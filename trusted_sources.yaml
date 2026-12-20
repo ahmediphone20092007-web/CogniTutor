@@ -1,0 +1,73 @@
+# Лестница доверия к источникам теории для CogniTutor.
+# Правило выбора: брать источник с наименьшим номером priority, который покрывает узел.
+# Переходить на следующую ступень только если предыдущие не дали материала.
+version: 1
+
+global_rules:
+  - "Каждый фрагмент теории в sources/auto/ сопровождается списком источников и полем status."
+  - "При противоречии источников побеждает источник с меньшим priority."
+  - "Источник уровня 4 никогда не используется как основание для проверки ответа ученика."
+  - "Язык источников не ограничен языком диалога: приоритет — качественные международные/англоязычные первоисточники с адаптацией и объяснением на языке ученика (ключевые термины можно дублировать в скобках)."
+  - "Для доменов stem_math и higher_math вычисления и символьные примеры в sources/auto/ проверяются через scripts/math_check.py; для programming — запуском кода/тестов."
+
+levels:
+  - priority: 1
+    id: user
+    name: "Материалы пользователя"
+    paths:
+      - "sources/user/"
+    status: verified
+    policy:
+      read_only: true
+      rule: "Никогда не перезаписывать, не переименовывать и не удалять файлы пользователя."
+
+  - priority: 2
+    id: curated_open
+    name: "Проверенные открытые базы"
+    status: verified
+    domains:
+      stem_math:
+        - "OpenStax Mathematics — открытые рецензируемые учебники (openstax.org/subjects/math)"
+        - "Khan Academy — курсы и практика от арифметики до calculus (khanacademy.org/math)"
+        - "Paul's Online Math Notes — алгебра и матанализ с разборами (tutorial.math.lamar.edu)"
+        - "Art of Problem Solving (AoPS) Wiki — олимпиадная и углублённая математика (artofproblemsolving.com/wiki)"
+        - "LibreTexts Mathematics — открытая библиотека учебников (math.libretexts.org)"
+        - "Национальные банки и классические задачники — только если релевантны цели (например: fipi.ru, msu.ru, Сканави, Прасолов, Шарыгин, Выгодский)"
+      higher_math:
+        - "Классические учебники и задачники: В. А. Зорич, Г. М. Фихтенгольц, Б. П. Демидович, А. И. Кострикин, W. Rudin, S. Axler"
+        - "MIT OpenCourseWare — курсы и конспекты по математике (ocw.mit.edu/courses/mathematics)"
+        - "Математические справочники: Encyclopedia of Mathematics (encyclopediaofmath.org), NIST DLMF (dlmf.nist.gov)"
+        - "Открытые программы и конспекты университетских курсов (мехмат/ВМК МГУ, МФТИ, открытые вузовские курсы)"
+      philosophy:
+        - "Stanford Encyclopedia of Philosophy — SEP (plato.stanford.edu)"
+        - "Internet Encyclopedia of Philosophy — IEP (iep.utm.edu)"
+        - "PhilPapers — академическая библиография и рецензируемые обзоры (philpapers.org)"
+        - "Новая философская энциклопедия ИФ РАН (iphlib.ru)"
+        - "Первоисточники в академических изданиях и переводах с указанием автора, сочинения и стандартной пагинации"
+      languages:
+        - "Авторитетные толковые и учебные словари с коллокациями и регистром (Oxford Learner's, Cambridge, Merriam-Webster, Duden, Грамота.ру)"
+        - "Языковые корпусы и словари сочетаемости (COCA, British National Corpus, НКРЯ — ruscorpora.ru, OZDIC)"
+        - "Официальные уровневые и экзаменационные стандарты: CEFR (Council of Europe), Cambridge English, IELTS, Goethe-Institut, DELF/DALF, JLPT"
+        - "Академические грамматики и справочники употребления (M. Swan, R. Murphy, Д. Э. Розенталь)"
+      programming:
+        - "Официальная документация языка, библиотеки или фреймворка (например docs.python.org, developer.mozilla.org, cppreference.com)"
+        - "RFC (rfc-editor.org)"
+        - "Спецификации стандартов: W3C, WHATWG, ECMA, ISO, POSIX"
+        - "Классические учебники и инженерные справочники: CLRS, SICP, M. Kleppmann (DDIA), OWASP Cheat Sheet Series (cheatsheetseries.owasp.org)"
+
+  - priority: 3
+    id: web_search
+    name: "Веб-поиск со сверкой"
+    status: cross_checked
+    policy:
+      min_independent_sources: 2
+      rule: "Факт принимается только при совпадении минимум в 2 независимых источниках. При расхождении — не использовать или пометить status: conflict."
+      record: "Сохранять URL каждого источника и дату обращения."
+
+  - priority: 4
+    id: model_memory
+    name: "Собственная память модели"
+    status: unverified
+    policy:
+      rule: "Допустимо только с явной пометкой status: unverified и предупреждением ученику."
+      upgrade: "Пометка снимается только после подтверждения источником уровня 1–3."

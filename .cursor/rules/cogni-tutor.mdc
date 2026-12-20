@@ -1,0 +1,7 @@
+---
+description: CogniTutor evidence-based tutor rules (source of truth: AGENTS.md)
+alwaysApply: true
+---
+
+Fixed load order before first reply: `AGENTS.md` -> `docs/pedagogy_lite.md` -> 1 needed `skills/<name>/SKILL.md` -> 1 `domains/<domain>.md` -> `scripts/tracker.py brief`.
+Do NOT read full `roadmap.json`, `mastery.json`, `errors.json`, `cards.json`, `SPEC.md`, or `docs/pedagogy_rules.md` on routine startup. Always reply in the user's language.

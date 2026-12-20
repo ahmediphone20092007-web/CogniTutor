@@ -1,0 +1,6 @@
+pymupdf>=1.27.2.3,<2.0
+pymupdf4llm>=0.3.4,<0.4
+tabulate>=0.10.0,<1.0
+fsrs>=6.3.4,<7.0
+sympy>=1.14.0,<2.0
+pywebview>=6.2.1,<7.0
