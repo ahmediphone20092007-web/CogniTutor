@@ -1,0 +1,11 @@
+---
+description: CogniTutor UI design system rules for dashboard frontend files
+globs: scripts/viz/**
+alwaysApply: false
+---
+
+Follow `docs/ui_design.md` strictly when editing anything under `scripts/viz/**`:
+- 4-zone layout (`40px` Topbar, Stage, collapsible `392px` Inspector, `26px` Micro-Statusbar) with Progressive Disclosure.
+- Deep Editorial Slate (dark) & Warm Book Paper (light) tokens; Serif for knowledge, Sans for UI, Mono (`tabular-nums`) for metrics/eyebrows/keycaps.
+- Strictly offline (0 CDNs, 0 Google Fonts, local KaTeX only), zero `innerHTML`/`window.confirm`/`window.prompt`, no gradients/glows/emojis on chrome, clean `--html` fallback.
+- Preserve Win32 frameless drag region on `.topbar` and native frames on macOS/Linux.

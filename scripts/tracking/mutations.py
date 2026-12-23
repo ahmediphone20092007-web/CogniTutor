@@ -11,15 +11,23 @@ from typing import Any
 
 from tracking.bkt import BktUpdateResult, apply_bkt_attempt
 from tracking.config import (
+    ARCHIVED_REASONING_MAX_ITEMS,
     HYPERCORRECTION_DAYS,
+    MENTAL_MODEL_MAX_ITEMS,
+    MISCONCEPTIONS_MAX_ITEMS,
+    REASONING_NOTE_MAX_LEN,
     VALID_CARD_TYPES,
     VALID_CBM_VALUES,
     VALID_ERROR_TYPES,
     VALID_GATE_FLAGS,
     VALID_LEVELS,
     VALID_STATUSES,
+    append_archived_reasoning,
     format_unknown_node_error,
+    merge_reasoning_entries_with_evicted,
+    normalize_reasoning_list,
     parse_iso_date,
+    resolve_misconceptions_with_removed,
 )
 
 # Sentinel distinguishes an omitted --next-review flag from explicitly clearing it to null.
@@ -48,6 +56,27 @@ class CardAddResult:
 
     record: dict[str, Any]
     total_cards: int
+
+
+@dataclass(frozen=True)
+class CardEditResult:
+    """Summary of an edited FSRS flashcard record."""
+
+    card_id: str
+    node_id: str
+    old_front: str
+    new_front: str
+    old_back: str
+    new_back: str
+
+
+@dataclass(frozen=True)
+class CardDeleteResult:
+    """Summary of a deleted FSRS flashcard record."""
+
+    card_id: str
+    node_id: str
+    remaining_cards: int
 
 
 @dataclass(frozen=True)
@@ -156,6 +185,12 @@ def apply_node_update(
     gate_false: Sequence[str] | None = None,
     next_review: Any = UNSET,
     last_studied: str | None = None,
+    notes: Any = UNSET,
+    mental_model_add: Sequence[str] | None = None,
+    misconceptions_add: Sequence[str] | None = None,
+    resolve_misconceptions: Sequence[str] | None = None,
+    allow_manual_mastered: bool = False,
+    today: date | None = None,
 ) -> NodeUpdateResult:
     """Validate and apply targeted updates to a node in mastery.json without partial writes."""
     node_state = mastery["nodes"].get(node_id)
@@ -168,6 +203,10 @@ def apply_node_update(
     if overlap:
         raise ValueError(f"Gate flag(s) cannot be set both true and false: {sorted(overlap)}.")
 
+    has_mm_add = bool(mental_model_add)
+    has_mc_add = bool(misconceptions_add)
+    has_mc_resolve = bool(resolve_misconceptions)
+
     if (
         status is None
         and level is None
@@ -175,6 +214,10 @@ def apply_node_update(
         and not to_false
         and next_review is UNSET
         and last_studied is None
+        and notes is UNSET
+        and not has_mm_add
+        and not has_mc_add
+        and not has_mc_resolve
     ):
         raise ValueError("No updates specified; provide at least one field flag.")
 
@@ -182,6 +225,65 @@ def apply_node_update(
         raise ValueError(f"Invalid status {status!r}; expected one of {VALID_STATUSES}.")
     if level is not None and level not in VALID_LEVELS:
         raise ValueError(f"Invalid level {level!r}; expected one of {VALID_LEVELS}.")
+
+    normalized_notes: Any = UNSET
+    if notes is not UNSET:
+        if notes is not None and not isinstance(notes, str):
+            raise ValueError(f"Field 'notes' must be a string or null, got {notes!r}.")
+        normalized_notes = notes
+
+    effective_date = today if today is not None else date.today()
+    prev_mm: list[str] | None = None
+    next_mm: list[str] | None = None
+    evicted_mm: list[str] = []
+    if has_mm_add:
+        assert mental_model_add is not None
+        prev_mm = normalize_reasoning_list(
+            node_state.get("mental_model"),
+            f"mastery.nodes[{node_id}].mental_model",
+            max_items=MENTAL_MODEL_MAX_ITEMS,
+            max_len=REASONING_NOTE_MAX_LEN,
+        )
+        next_mm, evicted_mm = merge_reasoning_entries_with_evicted(
+            prev_mm,
+            mental_model_add,
+            field_name="mental_model",
+            max_items=MENTAL_MODEL_MAX_ITEMS,
+            max_len=REASONING_NOTE_MAX_LEN,
+        )
+
+    prev_mc: list[str] | None = None
+    next_mc: list[str] | None = None
+    resolved_mc: list[str] = []
+    evicted_mc: list[str] = []
+    if has_mc_resolve or has_mc_add:
+        prev_mc = normalize_reasoning_list(
+            node_state.get("misconceptions"),
+            f"mastery.nodes[{node_id}].misconceptions",
+            max_items=MISCONCEPTIONS_MAX_ITEMS,
+            max_len=REASONING_NOTE_MAX_LEN,
+        )
+        candidate_mc = prev_mc
+        # Resolve before adding so a single command can replace an outdated misconception.
+        if has_mc_resolve:
+            assert resolve_misconceptions is not None
+            candidate_mc, resolved_mc = resolve_misconceptions_with_removed(
+                candidate_mc,
+                resolve_misconceptions,
+                field_name="misconceptions",
+                max_items=MISCONCEPTIONS_MAX_ITEMS,
+                max_len=REASONING_NOTE_MAX_LEN,
+            )
+        if has_mc_add:
+            assert misconceptions_add is not None
+            candidate_mc, evicted_mc = merge_reasoning_entries_with_evicted(
+                candidate_mc,
+                misconceptions_add,
+                field_name="misconceptions",
+                max_items=MISCONCEPTIONS_MAX_ITEMS,
+                max_len=REASONING_NOTE_MAX_LEN,
+            )
+        next_mc = candidate_mc
 
     normalized_next_review: Any = UNSET
     if next_review is not UNSET:
@@ -203,7 +305,7 @@ def apply_node_update(
     for flag in to_false:
         candidate_gate[flag] = False
 
-    if status == "mastered":
+    if status == "mastered" and not allow_manual_mastered:
         missing_flags = [flag for flag in VALID_GATE_FLAGS if not bool(candidate_gate.get(flag, False))]
         if missing_flags:
             raise ValueError(
@@ -231,8 +333,107 @@ def apply_node_update(
     if normalized_last_studied is not None:
         changes["last_studied"] = (node_state.get("last_studied"), normalized_last_studied)
         node_state["last_studied"] = normalized_last_studied
+    if normalized_notes is not UNSET:
+        changes["notes"] = (node_state.get("notes"), normalized_notes)
+        node_state["notes"] = normalized_notes
+    if next_mm is not None and prev_mm is not None and next_mm != prev_mm:
+        changes["mental_model"] = (prev_mm, next_mm)
+        node_state["mental_model"] = next_mm
+        if evicted_mm:
+            node_state["archived_mental_model"] = append_archived_reasoning(
+                node_state.get("archived_mental_model"),
+                evicted_mm,
+                reason="evicted",
+                archive_date=effective_date,
+                max_items=ARCHIVED_REASONING_MAX_ITEMS,
+            )
+    if next_mc is not None and prev_mc is not None and next_mc != prev_mc:
+        changes["misconceptions"] = (prev_mc, next_mc)
+        node_state["misconceptions"] = next_mc
+        if resolved_mc or evicted_mc:
+            archived = node_state.get("archived_misconceptions")
+            if resolved_mc:
+                archived = append_archived_reasoning(
+                    archived,
+                    resolved_mc,
+                    reason="resolved",
+                    archive_date=effective_date,
+                    max_items=ARCHIVED_REASONING_MAX_ITEMS,
+                )
+            if evicted_mc:
+                archived = append_archived_reasoning(
+                    archived,
+                    evicted_mc,
+                    reason="evicted",
+                    archive_date=effective_date,
+                    max_items=ARCHIVED_REASONING_MAX_ITEMS,
+                )
+            node_state["archived_misconceptions"] = archived
 
     return NodeUpdateResult(node_id=node_id, changes=changes)
+
+
+def _locate_card_index(cards_data: dict[str, Any], card_id: str) -> tuple[int, dict[str, Any]]:
+    if not isinstance(card_id, str) or not card_id.strip():
+        raise ValueError(f"Invalid card_id: {card_id!r}")
+    clean_card_id = card_id.strip()
+    matches = [
+        (idx, card)
+        for idx, card in enumerate(cards_data["cards"])
+        if card.get("id") == clean_card_id
+    ]
+    if not matches:
+        raise ValueError(f"Card {clean_card_id!r} not found.")
+    if len(matches) > 1:
+        raise ValueError(f"Duplicate card id {clean_card_id!r}.")
+    return matches[0]
+
+
+def update_card_record(
+    cards_data: dict[str, Any],
+    *,
+    card_id: str,
+    front: str,
+    back: str,
+) -> CardEditResult:
+    """Update a card's front/back text without altering its FSRS schedule or flag."""
+    if not isinstance(front, str):
+        raise ValueError(f"Field 'front' must be a string, got {front!r}.")
+    if not isinstance(back, str):
+        raise ValueError(f"Field 'back' must be a string, got {back!r}.")
+    clean_front = _require_non_empty_text(front, "front")
+    clean_back = _require_non_empty_text(back, "back")
+
+    _idx, card = _locate_card_index(cards_data, card_id)
+    old_front = str(card.get("front", ""))
+    old_back = str(card.get("back", ""))
+    card["front"] = clean_front
+    card["back"] = clean_back
+    return CardEditResult(
+        card_id=str(card["id"]),
+        node_id=str(card.get("node_id", "")),
+        old_front=old_front,
+        new_front=clean_front,
+        old_back=old_back,
+        new_back=clean_back,
+    )
+
+
+def delete_card_record(
+    cards_data: dict[str, Any],
+    *,
+    card_id: str,
+) -> CardDeleteResult:
+    """Remove a card by id from cards_data['cards'] after checking uniqueness."""
+    idx, card = _locate_card_index(cards_data, card_id)
+    removed_id = str(card["id"])
+    removed_node_id = str(card.get("node_id", ""))
+    del cards_data["cards"][idx]
+    return CardDeleteResult(
+        card_id=removed_id,
+        node_id=removed_node_id,
+        remaining_cards=len(cards_data["cards"]),
+    )
 
 
 def append_card_record(
@@ -289,6 +490,9 @@ def apply_step_record(
     gate_false: Sequence[str] | None = None,
     next_review: Any = UNSET,
     last_studied: str | None = None,
+    mental_model_add: Sequence[str] | None = None,
+    misconceptions_add: Sequence[str] | None = None,
+    resolve_misconceptions: Sequence[str] | None = None,
     error_type: str | None = None,
     what_happened: str | None = None,
     root_cause: str | None = None,
@@ -322,6 +526,9 @@ def apply_step_record(
             bool(gate_false),
             next_review is not UNSET,
             last_studied is not None,
+            bool(mental_model_add),
+            bool(misconceptions_add),
+            bool(resolve_misconceptions),
         )
     )
     if is_correct is None and not has_node_updates and not has_error:
@@ -351,6 +558,10 @@ def apply_step_record(
             gate_false=gate_false,
             next_review=next_review,
             last_studied=last_studied,
+            mental_model_add=mental_model_add,
+            misconceptions_add=misconceptions_add,
+            resolve_misconceptions=resolve_misconceptions,
+            today=today,
         )
     if has_error and errors_data is not None:
         assert error_type is not None and what_happened is not None
@@ -368,7 +579,7 @@ def apply_step_record(
             cbm_confidence=cbm_confidence,
         )
 
-    if bkt_result is not None or node_result is not None:
+    if bkt_result is not None or (node_result is not None and bool(node_result.changes)):
         mastery["nodes"][node_id] = candidate_mastery["nodes"][node_id]
     if error_result is not None and candidate_errors is not None and errors_data is not None:
         errors_data["errors"] = candidate_errors["errors"]

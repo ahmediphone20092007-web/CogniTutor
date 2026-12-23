@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import sys
@@ -13,6 +14,21 @@ from typing import Any
 
 from tabulate import tabulate
 
+from fire_engine import (
+    apply_diagnostic_rollback,
+    build_fire_preview,
+    compute_confidence_calibration,
+    make_confidence_check_event,
+    run_card_review_transaction,
+    run_undo_last_review_transaction,
+)
+from fsrs_exam import (
+    build_daily_plan,
+    recompute_node_readiness,
+    resolve_ref_now_utc,
+    study_today,
+)
+from obsidian_export import ExportObsidianResult, export_goal_to_obsidian
 from tracking.bkt import BktUpdateResult, apply_bkt_attempt
 from tracking.config import (
     VALID_CARD_TYPES,
@@ -27,7 +43,7 @@ from tracking.config import (
     resolve_paths,
     validate_goal_id,
 )
-from tracking.fsrs_adapter import CardReviewResult, apply_card_review
+from tracking.fsrs_adapter import CardReviewResult
 from tracking.lifecycle import (
     BackupResult,
     DeleteGoalResult,
@@ -56,8 +72,12 @@ from tracking.queries import (
     validate_roadmap_data,
 )
 from tracking.storage import (
+    UndoResult,
+    append_review_log_events,
+    file_lock,
     get_desired_retention,
     get_goal_deadline,
+    get_goal_exam_config,
     get_goal_why,
     list_goal_ids,
     load_cards,
@@ -66,10 +86,16 @@ from tracking.storage import (
     load_mastery,
     load_profile,
     load_roadmap,
+    read_review_log_events,
     require_active_goal,
     resolve_target_goal,
-    save_json_object,
+    save_cards_with_merge,
+    save_errors_with_merge,
+    save_mastery_with_merge,
+    snapshot_goal_mastery,
     switch_active_goal,
+    undo_goal_mastery,
+    update_goal_exam_config,
 )
 
 logger = logging.getLogger("tracker")
@@ -113,6 +139,34 @@ def _build_common_parser(*, suppress_defaults: bool) -> argparse.ArgumentParser:
     return common
 
 
+def _add_reasoning_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mental-model",
+        "--claim",
+        dest="mental_model",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Append a short mental-model takeaway (<=140 chars, max 3 FIFO; repeatable).",
+    )
+    parser.add_argument(
+        "--misconception",
+        dest="misconceptions",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Append an active misconception (<=140 chars, max 3 FIFO; repeatable).",
+    )
+    parser.add_argument(
+        "--resolve-misconception",
+        dest="resolve_misconceptions",
+        action="append",
+        default=[],
+        metavar="SUBSTR|all",
+        help="Remove misconceptions matching substring (case-insensitive) or 'all' (repeatable).",
+    )
+
+
 def _parse_bool_arg(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized == "true":
@@ -120,6 +174,14 @@ def _parse_bool_arg(value: str) -> bool:
     if normalized == "false":
         return False
     raise argparse.ArgumentTypeError(f"Expected 'true' or 'false', got {value!r}.")
+
+
+def _parse_confidence_arg(value: str) -> int:
+    normalized = value.strip().lower()
+    mapping = {"1": 1, "2": 2, "3": 3, "low": 1, "med": 2, "medium": 2, "high": 3}
+    if normalized in mapping:
+        return mapping[normalized]
+    raise argparse.ArgumentTypeError(f"Expected confidence 1/2/3 or low/med/high, got {value!r}.")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -179,6 +241,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=(1, 2, 3, 4),
         required=True,
         help="FSRS rating: 1=Again, 2=Hard, 3=Good, 4=Easy.",
+    )
+    review_parser.add_argument(
+        "--confidence",
+        "--cbm",
+        dest="confidence",
+        type=_parse_confidence_arg,
+        default=None,
+        help="Optional explicit confidence level (1/2/3 or low/med/high).",
+    )
+    review_parser.add_argument(
+        "--failed-prereq",
+        dest="failed_prereq",
+        default=None,
+        metavar="NODE_ID",
+        help="Explicitly attributed prerequisite node_id for Flow 3 diagnostic rollback (rating 1 only).",
     )
 
     due_parser = subparsers.add_parser(
@@ -270,6 +347,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="YYYY-MM-DD",
         help="Set last_studied date.",
     )
+    _add_reasoning_args(update_node_parser)
 
     step_parser = subparsers.add_parser(
         "record-step",
@@ -286,10 +364,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     step_parser.add_argument(
         "--cbm",
-        type=int,
-        choices=VALID_CBM_VALUES,
+        "--confidence",
+        dest="cbm",
+        type=_parse_confidence_arg,
         default=None,
-        help="CBM confidence (1/2/3). C=3 with error sets hypercorrection_due = +7 days.",
+        help="Confidence (1/2/3 or low/med/high). C=3 with error sets hypercorrection_due = +7 days.",
+    )
+    step_parser.add_argument(
+        "--failed-prereq",
+        dest="failed_prereq",
+        default=None,
+        metavar="NODE_ID",
+        help="Explicitly attributed prerequisite node_id for soft FIRe diagnostic rollback.",
     )
     step_parser.add_argument("--status", choices=VALID_STATUSES, default=None, help="New node status.")
     step_parser.add_argument("--level", choices=VALID_LEVELS, default=None, help="New node level.")
@@ -319,6 +405,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="YYYY-MM-DD",
         help="Set last_studied date.",
     )
+    _add_reasoning_args(step_parser)
     step_parser.add_argument(
         "--error-type",
         choices=VALID_ERROR_TYPES,
@@ -381,6 +468,132 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--yes",
         action="store_true",
         help="Confirm deletion (without --yes, only prints what would be deleted).",
+    )
+
+    obsidian_parser = subparsers.add_parser(
+        "export-obsidian",
+        parents=[sub_common],
+        help="Export a goal as linked Markdown notes for Obsidian with safe re-sync.",
+    )
+    obsidian_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id to export (defaults to --goal or active_goal).",
+    )
+    obsidian_parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Target Obsidian Vault folder (default: exports/obsidian/<goal_id>/).",
+    )
+    obsidian_parser.add_argument(
+        "--with-graph-config",
+        action="store_true",
+        help="Create or overwrite .obsidian/graph.json even if it already exists.",
+    )
+
+    undo_parser = subparsers.add_parser(
+        "undo",
+        parents=[sub_common],
+        help="Restore mastery.json from a rotating snapshot in state/goals/<goal_id>/.backups/.",
+    )
+    undo_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id to restore (defaults to --goal or active_goal).",
+    )
+    undo_parser.add_argument(
+        "--steps",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Number of backup steps to roll back (default: 1).",
+    )
+
+    today_parser = subparsers.add_parser(
+        "today",
+        parents=[sub_common],
+        help="Show daily FSRS-6 exam plan, Burden limits, recommended node, and session handoff.",
+    )
+    today_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id (defaults to --goal or active_goal).",
+    )
+    today_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override queue review limit for this output.",
+    )
+
+    exam_cfg_parser = subparsers.add_parser(
+        "set-exam-config",
+        parents=[sub_common],
+        help="Update exam_date, daily_review_limit, or desired_retention for a goal.",
+    )
+    exam_cfg_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id (defaults to --goal or active_goal).",
+    )
+    exam_cfg_parser.add_argument(
+        "--exam-date",
+        default=None,
+        metavar="YYYY-MM-DD|none",
+        help="Set exam date (syncs deadline) or 'none' to clear.",
+    )
+    exam_cfg_parser.add_argument(
+        "--daily-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Set daily review card limit (1..500).",
+    )
+    exam_cfg_parser.add_argument(
+        "--retention",
+        type=float,
+        default=None,
+        metavar="R",
+        help="Set base desired_retention (0 < R <= 0.95).",
+    )
+
+    undo_review_parser = subparsers.add_parser(
+        "undo-review",
+        parents=[sub_common],
+        help="Honestly revert the last un-reverted card review and all its FIRe effects (append-only log).",
+    )
+    undo_review_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id (defaults to --goal or active_goal).",
+    )
+
+    fire_preview_parser = subparsers.add_parser(
+        "fire-preview",
+        parents=[sub_common],
+        help="Preview Max-Path FIRe credit (down) and penalty (up) weights for a node.",
+    )
+    fire_preview_parser.add_argument("first", help="goal_id (when 2 args given) or node_id.")
+    fire_preview_parser.add_argument("second", nargs="?", default=None, help="node_id when goal_id is first.")
+
+    cal_parser = subparsers.add_parser(
+        "calibration",
+        parents=[sub_common],
+        help="Show confidence calibration summary strictly from explicit review_log.jsonl events.",
+    )
+    cal_parser.add_argument(
+        "goal_id",
+        nargs="?",
+        default=None,
+        help="Optional goal_id (defaults to --goal or active_goal).",
     )
     return parser.parse_args(argv)
 
@@ -451,27 +664,35 @@ def _print_bkt_result(goal_id: str, result: BktUpdateResult, as_json: bool) -> N
         print("  warning: сработало стоп-правило wheel_spinning (>= 10 попыток без серии из 3).")
 
 
-def _print_card_review(goal_id: str, result: CardReviewResult, as_json: bool) -> None:
+def _print_card_review(
+    goal_id: str,
+    result: CardReviewResult,
+    as_json: bool,
+    *,
+    fire_summary: dict[str, Any] | None = None,
+) -> None:
     if as_json:
-        _print_json(
-            {
-                "goal_id": goal_id,
-                "card_id": result.card_id,
-                "node_id": result.node_id,
-                "rating": result.rating,
-                "rating_name": result.rating_name,
-                "previous_state": result.previous_state,
-                "state": result.new_state,
-                "stability": result.stability,
-                "difficulty": result.difficulty,
-                "previous_due": result.previous_due,
-                "due": result.new_due,
-                "interval_days": result.interval_days,
-                "reps": result.reps,
-                "lapses": result.lapses,
-                "desired_retention": result.desired_retention,
-            }
-        )
+        payload: dict[str, Any] = {
+            "goal_id": goal_id,
+            "card_id": result.card_id,
+            "node_id": result.node_id,
+            "rating": result.rating,
+            "rating_name": result.rating_name,
+            "previous_state": result.previous_state,
+            "state": result.new_state,
+            "stability": result.stability,
+            "difficulty": result.difficulty,
+            "previous_due": result.previous_due,
+            "due": result.new_due,
+            "interval_days": result.interval_days,
+            "reps": result.reps,
+            "lapses": result.lapses,
+            "desired_retention": result.desired_retention,
+        }
+        if fire_summary is not None:
+            payload["event_id"] = fire_summary.get("event_id")
+            payload["fire_summary"] = fire_summary
+        _print_json(payload)
         return
 
     print(
@@ -484,6 +705,12 @@ def _print_card_review(goal_id: str, result: CardReviewResult, as_json: bool) ->
     print(f"  due:               {result.previous_due} -> {result.new_due} (+{result.interval_days} d)")
     print(f"  reps / lapses:     {result.reps} / {result.lapses}")
     print(f"  desired_retention: {result.desired_retention:.2f}")
+    if fire_summary and int(fire_summary.get("total_affected_cards", 0)) > 0:
+        print(
+            f"  FIRe:              down_credit={fire_summary['down_credit_nodes']}n/{fire_summary['down_credit_cards']}c "
+            f"up_penalty={fire_summary['up_penalty_nodes']}n/{fire_summary['up_penalty_cards']}c "
+            f"down_diag={fire_summary['down_diagnostic_nodes']}n/{fire_summary['down_diagnostic_cards']}c"
+        )
 
 
 def _print_due_items(report: dict[str, Any], as_json: bool) -> None:
@@ -652,6 +879,39 @@ def _print_node_context(ctx: dict[str, Any], as_json: bool) -> None:
     print(f"Node: {ctx['id']} ({ctx['goal_id']}) | domain: {ctx['domain']}")
     print(f"Title: {ctx['title']}")
     print(f"Meta: tier={ctx['tier']} weight={ctx['exam_weight']} bloom={ctx['target_bloom']}")
+    if ctx.get("why"):
+        print(f"Why: {ctx['why']}")
+    if ctx.get("notes"):
+        print(f"Notes: {ctx['notes']}")
+    if ctx.get("mental_model"):
+        print("Mental model:")
+        for item in ctx["mental_model"]:
+            print(f"  - {item}")
+    if ctx.get("misconceptions"):
+        print("Misconceptions:")
+        for item in ctx["misconceptions"]:
+            print(f"  - {item}")
+    if ctx.get("source_ref"):
+        ref_parts = []
+        for ref in ctx["source_ref"]:
+            loc = f"{ref['file']}#{ref['page']}" if ref.get("page") is not None else ref["file"]
+            ref_parts.append(f"{ref['label']} ({loc})" if ref.get("label") else loc)
+        print(f"Source refs: {', '.join(ref_parts)}")
+    if ctx.get("red_flag"):
+        print(f"Red flag: {', '.join(ctx.get('red_flag_reasons', []))}")
+    exam_sum = ctx.get("exam_summary")
+    if isinstance(exam_sum, dict) and exam_sum.get("exam_date"):
+        print(
+            f"Exam: {exam_sum['exam_date']} ({exam_sum['days_left']}d) "
+            f"· mode={exam_sum['mode']} · F-flagged={exam_sum['flagged_cards_total']}"
+        )
+    rd = ctx.get("readiness")
+    if isinstance(rd, dict) and rd.get("has_cards"):
+        rem_tag = " [REMEDIAL]" if rd.get("remedial") else ""
+        print(
+            f"Readiness: R_own={round(rd['r_own'] * 100)}% "
+            f"Q20={round(rd['q20'] * 100)}% R_eff={round(rd['r_eff'] * 100)}%{rem_tag}"
+        )
     print(
         f"State: status={ctx['status']} level={ctx['level']} p={ctx['bkt_p_mastery']:.4f} "
         f"win={ctx['attempts_in_window']} streak={ctx['consecutive_correct']} "
@@ -666,6 +926,16 @@ def _print_node_context(ctx: dict[str, Any], as_json: bool) -> None:
         else "-"
     )
     print(f"Prereqs: {prereqs}")
+    prereq_notes = [
+        item for item in ctx["prerequisites"] if item.get("mental_model") or item.get("misconceptions")
+    ]
+    if prereq_notes:
+        print("Prereq context:")
+        for item in prereq_notes:
+            if item.get("mental_model"):
+                print(f"  - {item['id']} mental_model: {'; '.join(item['mental_model'])}")
+            if item.get("misconceptions"):
+                print(f"  - {item['id']} misconceptions: {'; '.join(item['misconceptions'])}")
     print(f"Sources user: {', '.join(ctx['sources_user']) if ctx['sources_user'] else '-'}")
     print(f"Sources auto: {', '.join(ctx['sources_auto']) if ctx['sources_auto'] else '-'}")
     print(f"Benchmarks: {', '.join(ctx['benchmark_refs']) if ctx['benchmark_refs'] else '-'}")
@@ -715,11 +985,21 @@ def _print_node_updated(goal_id: str, result: NodeUpdateResult, as_json: bool) -
         return
     parts = [f"{field}: {old} -> {new}" for field, (old, new) in result.changes.items()]
     print(f"Node updated: {goal_id} / {result.node_id}")
+    if not parts:
+        print("  (no changes)")
+        return
     for part in parts:
         print(f"  {part}")
 
 
-def _print_step_recorded(goal_id: str, result: StepRecordResult, as_json: bool) -> None:
+def _print_step_recorded(
+    goal_id: str,
+    result: StepRecordResult,
+    as_json: bool,
+    *,
+    confidence_event_id: str | None = None,
+    fire_summary: dict[str, Any] | None = None,
+) -> None:
     if as_json:
         payload: dict[str, Any] = {
             "goal_id": goal_id,
@@ -744,6 +1024,10 @@ def _print_step_recorded(goal_id: str, result: StepRecordResult, as_json: bool) 
             }
         if result.error_result is not None:
             payload["error"] = result.error_result.record
+        if confidence_event_id is not None:
+            payload["confidence_event_id"] = confidence_event_id
+        if fire_summary is not None:
+            payload["fire_summary"] = fire_summary
         _print_json(payload)
         return
 
@@ -757,7 +1041,7 @@ def _print_step_recorded(goal_id: str, result: StepRecordResult, as_json: bool) 
             f"({outcome}, win={bkt.attempts_in_window}, streak={bkt.consecutive_correct}, "
             f"spin={str(bkt.wheel_spinning).lower()})"
         )
-    if result.node_result is not None:
+    if result.node_result is not None and result.node_result.changes:
         summary = ", ".join(
             f"{field}={old}->{new}" for field, (old, new) in result.node_result.changes.items()
         )
@@ -767,6 +1051,11 @@ def _print_step_recorded(goal_id: str, result: StepRecordResult, as_json: bool) 
         cbm = err["cbm_confidence"] if err["cbm_confidence"] is not None else "-"
         hc = err["hypercorrection_due"] or "-"
         print(f"  Error: {err['id']} [{err['type']}, C={cbm}, hc={hc}]")
+    if fire_summary and int(fire_summary.get("down_diagnostic_cards", 0)) > 0:
+        print(
+            f"  FIRe diagnostic rollback: {fire_summary['down_diagnostic_nodes']} node(s), "
+            f"{fire_summary['down_diagnostic_cards']} card(s)"
+        )
 
 
 def _print_card_added(goal_id: str, result: CardAddResult, as_json: bool) -> None:
@@ -955,6 +1244,7 @@ def _handle_update_bkt(
     profile = load_profile(paths)
     goal_id = resolve_target_goal(profile, explicit_goal)
     mastery = load_mastery(paths, goal_id)
+    base_mastery = copy.deepcopy(mastery)
     node_state = mastery["nodes"].get(node_id)
     if not isinstance(node_state, dict):
         raise ValueError(
@@ -966,7 +1256,12 @@ def _handle_update_bkt(
         )
 
     result = apply_bkt_attempt(node_state, node_id=node_id, is_correct=is_correct, today=today)
-    save_json_object(paths.mastery_path(goal_id), mastery)
+    save_mastery_with_merge(
+        paths.mastery_path(goal_id),
+        base_mastery,
+        mastery,
+        before_write=lambda: snapshot_goal_mastery(paths, goal_id),
+    )
     _print_bkt_result(goal_id, result, as_json)
 
 
@@ -977,26 +1272,23 @@ def _handle_review_card(
     rating: int,
     today: date,
     as_json: bool,
+    *,
+    confidence: int | None = None,
+    failed_prereq_id: str | None = None,
 ) -> None:
     profile = load_profile(paths)
     goal_id = resolve_target_goal(profile, explicit_goal)
-    desired_retention = get_desired_retention(profile, goal_id)
-    cards_data = load_cards(paths, goal_id)
-
-    matches = [card for card in cards_data["cards"] if card.get("id") == card_id]
-    if not matches:
-        raise ValueError(f"Card {card_id!r} not found in state/goals/{goal_id}/cards.json.")
-    if len(matches) > 1:
-        raise ValueError(f"Duplicate card id {card_id!r} found in state/goals/{goal_id}/cards.json.")
-
-    result = apply_card_review(
-        card_record=matches[0],
-        rating_value=rating,
+    tx = run_card_review_transaction(
+        paths,
+        goal_id,
+        card_id,
+        rating,
         today=today,
-        desired_retention=desired_retention,
+        confidence=confidence,
+        failed_prereq_id=failed_prereq_id,
+        snapshot_mastery=True,
     )
-    save_json_object(paths.cards_path(goal_id), cards_data)
-    _print_card_review(goal_id, result, as_json)
+    _print_card_review(goal_id, tx.review_result, as_json, fire_summary=tx.fire_summary)
 
 
 def _build_goal_due_report(paths: Any, goal_id: str, today: date, now_utc: datetime | None) -> dict[str, Any]:
@@ -1104,6 +1396,7 @@ def _handle_context(
     paths: Any,
     explicit_goal: str | None,
     node_id: str,
+    today: date,
     as_json: bool,
 ) -> None:
     profile = load_profile(paths)
@@ -1111,11 +1404,16 @@ def _handle_context(
     roadmap = load_roadmap(paths, goal_id)
     mastery = load_mastery(paths, goal_id)
     errors_data = load_errors(paths, goal_id)
+    cards_data = load_cards(paths, goal_id) if paths.cards_path(goal_id).is_file() else None
+    exam_cfg = get_goal_exam_config(profile, goal_id)
     ctx = build_node_context(
         roadmap=roadmap,
         mastery=mastery,
         errors_data=errors_data,
         node_id=node_id,
+        cards_data=cards_data,
+        today=today,
+        goal_exam_config=exam_cfg,
     )
     _print_node_context(ctx, as_json)
 
@@ -1137,6 +1435,7 @@ def _handle_log_error(
     goal_id = resolve_target_goal(profile, explicit_goal)
     mastery = load_mastery(paths, goal_id)
     errors_data = load_errors(paths, goal_id)
+    base_errors = copy.deepcopy(errors_data)
     result = append_error_record(
         errors_data,
         mastery,
@@ -1148,7 +1447,8 @@ def _handle_log_error(
         today=today,
         cbm_confidence=cbm_confidence,
     )
-    save_json_object(paths.errors_path(goal_id), errors_data)
+    snapshot_goal_mastery(paths, goal_id)
+    save_errors_with_merge(paths.errors_path(goal_id), base_errors, errors_data)
     _print_error_logged(goal_id, result, as_json)
 
 
@@ -1163,11 +1463,16 @@ def _handle_update_node(
     gate_false: list[str],
     next_review_raw: str | None,
     last_studied: str | None,
+    mental_model_add: list[str],
+    misconceptions_add: list[str],
+    resolve_misconceptions: list[str],
+    today: date,
     as_json: bool,
 ) -> None:
     profile = load_profile(paths)
     goal_id = resolve_target_goal(profile, explicit_goal)
     mastery = load_mastery(paths, goal_id)
+    base_mastery = copy.deepcopy(mastery)
     if next_review_raw is None:
         next_review: Any = UNSET
     elif next_review_raw.strip().lower() in ("none", "null"):
@@ -1184,8 +1489,18 @@ def _handle_update_node(
         gate_false=gate_false,
         next_review=next_review,
         last_studied=last_studied,
+        mental_model_add=mental_model_add,
+        misconceptions_add=misconceptions_add,
+        resolve_misconceptions=resolve_misconceptions,
+        today=today,
     )
-    save_json_object(paths.mastery_path(goal_id), mastery)
+    if result.changes:
+        save_mastery_with_merge(
+            paths.mastery_path(goal_id),
+            base_mastery,
+            mastery,
+            before_write=lambda: snapshot_goal_mastery(paths, goal_id),
+        )
     _print_node_updated(goal_id, result, as_json)
 
 
@@ -1210,18 +1525,43 @@ def _handle_record_step(
     gate_false: list[str],
     next_review_raw: str | None,
     last_studied: str | None,
+    mental_model_add: list[str],
+    misconceptions_add: list[str],
+    resolve_misconceptions: list[str],
     error_type: str | None,
     what_happened: str | None,
     root_cause: str | None,
     fix_action: str | None,
+    failed_prereq_id: str | None = None,
     today: date,
     as_json: bool,
 ) -> None:
     profile = load_profile(paths)
     goal_id = resolve_target_goal(profile, explicit_goal)
+    mastery_path = paths.mastery_path(goal_id)
+    log_path = paths.review_log_path(goal_id)
+    clean_failed_prereq = failed_prereq_id.strip() if isinstance(failed_prereq_id, str) and failed_prereq_id.strip() else None
+
+    if clean_failed_prereq is not None and is_correct is True:
+        raise ValueError("Cannot combine --correct true with --failed-prereq.")
+
     mastery = load_mastery(paths, goal_id)
+    base_mastery = copy.deepcopy(mastery)
     needs_errors = any(field is not None for field in (error_type, what_happened, root_cause, fix_action))
     errors_data = load_errors(paths, goal_id) if needs_errors else None
+    base_errors = copy.deepcopy(errors_data) if errors_data is not None else None
+
+    if clean_failed_prereq is not None:
+        if clean_failed_prereq == node_id:
+            raise ValueError("--failed-prereq must differ from the target node_id.")
+        if clean_failed_prereq not in mastery.get("nodes", {}):
+            raise ValueError(
+                format_unknown_node_error(
+                    clean_failed_prereq,
+                    mastery.get("nodes", {}).keys(),
+                    f"state/goals/{goal_id}/mastery.json",
+                )
+            )
 
     result = apply_step_record(
         mastery,
@@ -1236,16 +1576,93 @@ def _handle_record_step(
         gate_false=gate_false,
         next_review=_parse_optional_next_review(next_review_raw),
         last_studied=last_studied,
+        mental_model_add=mental_model_add,
+        misconceptions_add=misconceptions_add,
+        resolve_misconceptions=resolve_misconceptions,
         error_type=error_type,
         what_happened=what_happened,
         root_cause=root_cause,
         fix_action=fix_action,
     )
-    if result.bkt_result is not None or result.node_result is not None:
-        save_json_object(paths.mastery_path(goal_id), mastery)
-    if result.error_result is not None and errors_data is not None:
-        save_json_object(paths.errors_path(goal_id), errors_data)
-    _print_step_recorded(goal_id, result, as_json)
+    mastery_changed = result.bkt_result is not None or (
+        result.node_result is not None and bool(result.node_result.changes)
+    )
+    error_changed = result.error_result is not None and errors_data is not None and base_errors is not None
+
+    log_events: list[dict[str, Any]] = []
+    confidence_event_id: str | None = None
+    fire_summary: dict[str, Any] | None = None
+    ref_now = resolve_ref_now_utc(today)
+
+    if cbm_confidence is not None and is_correct is not None:
+        conf_ev = make_confidence_check_event(
+            node_id,
+            cbm_confidence,
+            is_correct,
+            today=today,
+            now_utc=ref_now,
+            failed_prereq_id=clean_failed_prereq,
+        )
+        confidence_event_id = conf_ev["event_id"]
+        log_events.append(conf_ev)
+
+    with file_lock(mastery_path):
+        diag_events: list[dict[str, Any]] = []
+        if clean_failed_prereq is not None and paths.cards_path(goal_id).is_file() and paths.roadmap_path(goal_id).is_file():
+            roadmap = load_roadmap(paths, goal_id)
+            cards_data = load_cards(paths, goal_id)
+            base_cards = copy.deepcopy(cards_data)
+            parent_id = confidence_event_id or f"step-{today.isoformat()}-{node_id}"
+            diag_events = apply_diagnostic_rollback(
+                roadmap=roadmap,
+                mastery=mastery,
+                cards_data=cards_data,
+                trigger_node_id=node_id,
+                targets=[(clean_failed_prereq, 1.0)],
+                parent_event_id=parent_id,
+                today=today,
+                ref_now_utc=ref_now,
+            )
+            if diag_events:
+                save_cards_with_merge(paths.cards_path(goal_id), base_cards, cards_data)
+                log_events.extend(diag_events)
+                readiness = recompute_node_readiness(
+                    roadmap,
+                    mastery,
+                    cards_data,
+                    today=today,
+                    now_utc=ref_now,
+                    apply_to_mastery=True,
+                )
+                if any(item.get("changed") for item in readiness.values()):
+                    mastery_changed = True
+                fire_summary = {
+                    "down_diagnostic_nodes": 1,
+                    "down_diagnostic_cards": len(diag_events),
+                }
+
+        if mastery_changed:
+            save_mastery_with_merge(
+                mastery_path,
+                base_mastery,
+                mastery,
+                before_write=lambda: snapshot_goal_mastery(paths, goal_id),
+                use_lock=False,
+            )
+        elif error_changed:
+            snapshot_goal_mastery(paths, goal_id)
+        if error_changed and errors_data is not None and base_errors is not None:
+            save_errors_with_merge(paths.errors_path(goal_id), base_errors, errors_data)
+        if log_events:
+            append_review_log_events(log_path, log_events, lock_target=None)
+
+    _print_step_recorded(
+        goal_id,
+        result,
+        as_json,
+        confidence_event_id=confidence_event_id,
+        fire_summary=fire_summary,
+    )
 
 
 def _handle_add_card(
@@ -1263,6 +1680,7 @@ def _handle_add_card(
     goal_id = resolve_target_goal(profile, explicit_goal)
     mastery = load_mastery(paths, goal_id)
     cards_data = load_cards(paths, goal_id)
+    base_cards = copy.deepcopy(cards_data)
     result = append_card_record(
         cards_data,
         mastery,
@@ -1272,8 +1690,330 @@ def _handle_add_card(
         today=today,
         card_type=card_type,
     )
-    save_json_object(paths.cards_path(goal_id), cards_data)
+    snapshot_goal_mastery(paths, goal_id)
+    save_cards_with_merge(paths.cards_path(goal_id), base_cards, cards_data)
     _print_card_added(goal_id, result, as_json)
+
+
+def _print_obsidian_export(result: ExportObsidianResult, as_json: bool) -> None:
+    if as_json:
+        _print_json(
+            {
+                "goal_id": result.goal_id,
+                "output_dir": str(result.output_dir),
+                "moc_path": str(result.moc_path),
+                "exported_nodes": result.exported_nodes,
+                "written_files": result.written_files,
+                "removed_stale": result.removed_stale,
+                "graph_config_path": str(result.graph_config_path),
+                "graph_config_written": result.graph_config_written,
+            }
+        )
+        return
+
+    print(f"Obsidian export complete — goal: {result.goal_id}")
+    print(f"  output_dir:           {result.output_dir}")
+    print(f"  moc_path:             {result.moc_path}")
+    print(f"  exported_nodes:       {result.exported_nodes}")
+    print(f"  written_files:        {result.written_files}")
+    print(f"  removed_stale:        {result.removed_stale}")
+    print(
+        f"  graph_config_written: {result.graph_config_written} ({result.graph_config_path})"
+    )
+
+
+def _print_undo_result(result: UndoResult, as_json: bool) -> None:
+    if as_json:
+        _print_json(
+            {
+                "goal_id": result.goal_id,
+                "steps": result.steps,
+                "restored_from": str(result.restored_from),
+                "safety_snapshot": str(result.safety_snapshot) if result.safety_snapshot is not None else None,
+                "previous_revision": result.previous_revision,
+                "new_revision": result.new_revision,
+            }
+        )
+        return
+    print(f"Undo complete — goal: {result.goal_id} (steps: {result.steps})")
+    print(f"  restored_from:   {result.restored_from}")
+    if result.safety_snapshot is not None:
+        print(f"  safety_snapshot: {result.safety_snapshot}")
+    print(f"  revision:        {result.previous_revision} -> {result.new_revision}")
+
+
+def _handle_undo(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    steps: int,
+    as_json: bool,
+) -> None:
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    target_goal = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    result = undo_goal_mastery(paths, target_goal, steps=steps)
+    _print_undo_result(result, as_json)
+
+
+def _handle_export_obsidian(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    out_dir: Path | None,
+    with_graph_config: bool,
+    today: date,
+    as_json: bool,
+) -> None:
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    target_goal = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    result = export_goal_to_obsidian(
+        paths,
+        target_goal,
+        out_dir=out_dir,
+        today=today,
+        with_graph_config=with_graph_config,
+    )
+    _print_obsidian_export(result, as_json)
+
+
+def _print_daily_plan(plan: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        _print_json(plan)
+        return
+
+    exam_str = (
+        f"{plan['exam_date']} ({plan['tau_days']}d)"
+        if plan.get("exam_date") and plan.get("tau_days") is not None
+        else "not set"
+    )
+    print(f"Today plan — goal: {plan['goal_id']} | date: {plan['date']} | mode: {plan['mode']}")
+    print(
+        f"  Exam: {exam_str} | Burden: {plan['burden']:.1f}/{plan['daily_review_limit']} "
+        f"| New limit: {plan['new_cards_limit']}"
+    )
+    pace = plan.get("pace_forecast", {})
+    if pace.get("hw_total", 0) > 0:
+        print(
+            f"  High-weight: {pace['hw_mastered']}/{pace['hw_total']} "
+            f"| Pace: {pace['status']}"
+        )
+        if pace.get("recommendation_ru"):
+            print(f"  Note: {pace['recommendation_ru']}")
+    print(
+        f"  Queue: {plan['today_count']} card(s) (~{plan['est_minutes']} min) "
+        f"[due={plan['due_total']}, pull_forward={plan['pull_forward_count']}]"
+    )
+    top_queue = plan.get("queue", [])[:5]
+    if top_queue:
+        print("  Top queue:")
+        for idx, item in enumerate(top_queue, start=1):
+            pf_tag = " [pull-forward]" if item.get("pull_forward") else ""
+            print(
+                f"    {idx}. {item['id']} ({item['node_id']}) "
+                f"R={round(item['r_now'] * 100)}% w={item['weight']} ev={item['exam_ev_gain']:.3f}{pf_tag}"
+            )
+    rec = plan.get("next_recommended_node")
+    if isinstance(rec, dict):
+        rem_tag = " [REMEDIAL]" if rec.get("remedial") else ""
+        print(
+            f"  Next node: {rec['node_id']} — {rec['title']} "
+            f"(reason={rec['reason']}, R_eff={round(rec['r_eff'] * 100)}%){rem_tag}"
+        )
+    flagged = plan.get("flagged_card_ids", [])
+    if flagged:
+        print(f"  Flagged (F): {', '.join(flagged)}")
+    print("\nHandoff prompt:")
+    print(plan.get("handoff_prompt_ru", ""))
+
+
+def _handle_today(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    today: date,
+    limit_override: int | None,
+    as_json: bool,
+) -> None:
+    if not paths.profile_path.is_file():
+        message = "NO_PROFILE: run scripts/setup.py or goal-init"
+        if as_json:
+            _print_json({"status": "no_profile", "message": message})
+            return
+        print(message)
+        return
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    active_raw = profile.get("active_goal")
+    has_active = isinstance(active_raw, str) and bool(active_raw.strip())
+    if explicit_goal is None and positional_goal_id is None and not has_active:
+        if as_json:
+            _print_json({"active_goal": None, "status": "no_active_goal"})
+            return
+        print("Active goal: none (run goal-init)")
+        return
+
+    goal_id = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    roadmap = load_roadmap(paths, goal_id)
+    mastery = load_mastery(paths, goal_id)
+    cards_data = load_cards(paths, goal_id)
+    errors_data = load_errors(paths, goal_id) if paths.errors_path(goal_id).is_file() else {"errors": []}
+    exam_cfg = get_goal_exam_config(profile, goal_id)
+    plan = build_daily_plan(
+        roadmap,
+        mastery,
+        cards_data,
+        exam_cfg,
+        today=today,
+        errors_data=errors_data,
+        limit_override=limit_override,
+    )
+    _print_daily_plan(plan, as_json)
+
+
+def _handle_set_exam_config(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    exam_date_raw: str | None,
+    daily_limit: int | None,
+    retention: float | None,
+    as_json: bool,
+) -> None:
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    goal_id = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    from tracking.storage import _CONFIG_UNSET
+
+    updated = update_goal_exam_config(
+        paths,
+        goal_id,
+        exam_date=_CONFIG_UNSET if exam_date_raw is None else exam_date_raw,
+        daily_review_limit=_CONFIG_UNSET if daily_limit is None else daily_limit,
+        desired_retention=_CONFIG_UNSET if retention is None else retention,
+    )
+    if as_json:
+        _print_json({"goal_id": goal_id, **updated})
+        return
+    print(
+        f"Exam config updated — {goal_id}: "
+        f"exam_date={updated['exam_date'] or 'none'} "
+        f"daily_limit={updated['daily_review_limit']} "
+        f"retention={updated['desired_retention']:.2f}"
+    )
+
+
+def _handle_undo_review(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    today: date,
+    as_json: bool,
+) -> None:
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    target_goal = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    res = run_undo_last_review_transaction(paths, target_goal, today=today)
+    output_payload = {k: v for k, v in res.items() if k != "revert_event"}
+    if as_json:
+        _print_json(output_payload)
+        return
+    if not res["reverted"]:
+        print(f"Nothing to undo — goal: {target_goal}")
+        return
+    print(f"Review undone — goal: {target_goal} | card: {res['card_id']} ({res['node_id']})")
+    print(
+        f"  reverted_event: {res['reverted_event_id']} "
+        f"| restored FIRe: {res['restored_fire_events']} event(s), {res['restored_fire_cards']} card(s)"
+    )
+
+
+def _handle_fire_preview(
+    paths: Any,
+    explicit_goal: str | None,
+    first: str,
+    second: str | None,
+    as_json: bool,
+) -> None:
+    profile = load_profile(paths)
+    if second is not None:
+        if explicit_goal is not None and explicit_goal != first:
+            raise ValueError(
+                f"Conflicting goal arguments: positional {first!r} vs --goal {explicit_goal!r}."
+            )
+        goal_id = validate_goal_id(first)
+        node_id = second
+    else:
+        goal_id = resolve_target_goal(profile, explicit_goal)
+        node_id = first
+    roadmap = load_roadmap(paths, goal_id)
+    preview = build_fire_preview(roadmap, node_id)
+    if as_json:
+        _print_json({"goal_id": goal_id, **preview})
+        return
+    print(f"FIRe preview — goal: {goal_id} | node: {node_id}")
+    print("  Down credit (encompassings -> lower):")
+    if not preview["down_credit"]:
+        print("    - none")
+    else:
+        for item in preview["down_credit"]:
+            print(f"    - {item['node_id']}: {item['weight']:.4f}")
+    print("  Up penalty (dependents -> upper):")
+    if not preview["up_penalty"]:
+        print("    - none")
+    else:
+        for item in preview["up_penalty"]:
+            print(f"    - {item['node_id']}: {item['weight']:.4f}")
+
+
+def _handle_calibration(
+    paths: Any,
+    explicit_goal: str | None,
+    positional_goal_id: str | None,
+    as_json: bool,
+) -> None:
+    if explicit_goal is not None and positional_goal_id is not None and explicit_goal != positional_goal_id:
+        raise ValueError(
+            f"Conflicting goal arguments: positional {positional_goal_id!r} vs --goal {explicit_goal!r}."
+        )
+    profile = load_profile(paths)
+    target_goal = resolve_target_goal(profile, positional_goal_id or explicit_goal)
+    events = read_review_log_events(paths.review_log_path(target_goal))
+    summary = compute_confidence_calibration(events, goal_id=target_goal)
+    if as_json:
+        _print_json(summary)
+        return
+    print(
+        f"Confidence calibration — goal: {target_goal} "
+        f"(explicit samples: {summary['total_samples']})"
+    )
+    if summary["total_samples"] == 0:
+        print("  No explicit confidence records yet.")
+        return
+    labels = {"3": "Confident (3)", "2": "Unsure (2)", "1": "Guessed (1)"}
+    for lvl in ("3", "2", "1"):
+        row = summary["levels"][lvl]
+        acc_str = f"{row['accuracy_pct']:.1f}%" if row["accuracy_pct"] is not None else "-"
+        print(f"  {labels[lvl]}: {acc_str} ({row['correct']}/{row['total']})")
+    print(f"  False confident (C=3 wrong): {summary['false_confident_count']}")
+    gap = summary["overconfidence_gap"]
+    print(f"  Overconfidence gap: {gap:+.4f}" if isinstance(gap, float) else "  Overconfidence gap: -")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1286,7 +2026,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         paths = resolve_paths(args.root)
-        today = parse_iso_date(args.today, "--today") if args.today is not None else date.today()
+        today = parse_iso_date(args.today, "--today") if args.today is not None else study_today()
 
         if args.command == "goals":
             _handle_goals(paths, args.json)
@@ -1299,13 +2039,22 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "update-bkt":
             _handle_update_bkt(paths, args.goal, args.node_id, bool(args.correct), today, args.json)
         elif args.command == "review-card":
-            _handle_review_card(paths, args.goal, args.card_id, args.rating, today, args.json)
+            _handle_review_card(
+                paths,
+                args.goal,
+                args.card_id,
+                args.rating,
+                today,
+                args.json,
+                confidence=args.confidence,
+                failed_prereq_id=args.failed_prereq,
+            )
         elif args.command == "due":
             _handle_due(paths, args.goal, bool(args.all_goals), today, args.json)
         elif args.command == "brief":
             _handle_brief(paths, args.goal, today, args.top, args.json)
         elif args.command == "context":
-            _handle_context(paths, args.goal, args.node_id, args.json)
+            _handle_context(paths, args.goal, args.node_id, today, args.json)
         elif args.command == "log-error":
             _handle_log_error(
                 paths,
@@ -1330,6 +2079,10 @@ def main(argv: list[str] | None = None) -> int:
                 gate_false=list(args.gate_false),
                 next_review_raw=args.next_review,
                 last_studied=args.last_studied,
+                mental_model_add=list(args.mental_model),
+                misconceptions_add=list(args.misconceptions),
+                resolve_misconceptions=list(args.resolve_misconceptions),
+                today=today,
                 as_json=args.json,
             )
         elif args.command == "record-step":
@@ -1345,10 +2098,14 @@ def main(argv: list[str] | None = None) -> int:
                 gate_false=list(args.gate_false),
                 next_review_raw=args.next_review,
                 last_studied=args.last_studied,
+                mental_model_add=list(args.mental_model),
+                misconceptions_add=list(args.misconceptions),
+                resolve_misconceptions=list(args.resolve_misconceptions),
                 error_type=args.error_type,
                 what_happened=args.what,
                 root_cause=args.cause,
                 fix_action=args.fix,
+                failed_prereq_id=args.failed_prereq,
                 today=today,
                 as_json=args.json,
             )
@@ -1375,6 +2132,36 @@ def main(argv: list[str] | None = None) -> int:
                 delete_goal(paths, args.goal_id, confirm=bool(args.yes)),
                 args.json,
             )
+        elif args.command == "undo":
+            _handle_undo(paths, args.goal, args.goal_id, int(args.steps), args.json)
+        elif args.command == "today":
+            _handle_today(paths, args.goal, args.goal_id, today, args.limit, args.json)
+        elif args.command == "set-exam-config":
+            _handle_set_exam_config(
+                paths,
+                args.goal,
+                args.goal_id,
+                args.exam_date,
+                args.daily_limit,
+                args.retention,
+                args.json,
+            )
+        elif args.command == "export-obsidian":
+            _handle_export_obsidian(
+                paths,
+                args.goal,
+                args.goal_id,
+                args.out,
+                bool(args.with_graph_config),
+                today,
+                args.json,
+            )
+        elif args.command == "undo-review":
+            _handle_undo_review(paths, args.goal, args.goal_id, today, args.json)
+        elif args.command == "fire-preview":
+            _handle_fire_preview(paths, args.goal, args.first, args.second, args.json)
+        elif args.command == "calibration":
+            _handle_calibration(paths, args.goal, args.goal_id, args.json)
         else:
             raise ValueError(f"Unknown command: {args.command!r}")
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:

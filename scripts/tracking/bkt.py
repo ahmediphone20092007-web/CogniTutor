@@ -104,9 +104,11 @@ def apply_bkt_attempt(
             wheel_spinning = True
 
     last_studied = today.isoformat()
+    consec_fails = 0 if is_correct else _require_non_negative_int(node_state.get("consec_fails", 0), "consec_fails") + 1
     node_state["bkt_p_mastery"] = new_p
     node_state["attempts_in_window"] = attempts
     node_state["consecutive_correct"] = streak
+    node_state["consec_fails"] = consec_fails
     node_state["wheel_spinning"] = wheel_spinning
     node_state["last_studied"] = last_studied
 

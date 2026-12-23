@@ -12,6 +12,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from fire_engine import run_card_review_transaction
+from fsrs_exam import node_weight, study_today
 from tracking.config import (
     VALID_RATINGS,
     TrackerPaths,
@@ -19,15 +21,14 @@ from tracking.config import (
     parse_iso_date,
     resolve_paths,
 )
-from tracking.fsrs_adapter import apply_card_review
 from tracking.queries import collect_due_cards
 from tracking.storage import (
-    get_desired_retention,
+    get_goal_exam_config,
     list_goal_ids,
     load_cards,
     load_profile,
+    load_roadmap,
     resolve_target_goal,
-    save_json_object,
 )
 
 DEFAULT_DAILY_LIMIT = 20
@@ -47,6 +48,8 @@ class QueuedCard:
     desired_retention: float
     cards_data: dict[str, Any]
     card_record: dict[str, Any]
+    exam_date: date | None = None
+    node_weight: float = 1.0
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -96,7 +99,17 @@ def _collect_goal_queue(
     today: date,
 ) -> list[QueuedCard]:
     cards_data = load_cards(paths, goal_id)
-    desired_retention = get_desired_retention(profile, goal_id)
+    exam_cfg = get_goal_exam_config(profile, goal_id)
+    desired_retention = exam_cfg["desired_retention"]
+    exam_date = parse_iso_date(exam_cfg["exam_date"], "exam_date") if exam_cfg.get("exam_date") else None
+    weights_by_node: dict[str, float] = {}
+    if paths.roadmap_path(goal_id).is_file():
+        roadmap = load_roadmap(paths, goal_id)
+        weights_by_node = {
+            node["id"]: node_weight(node)
+            for node in roadmap.get("nodes", [])
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+        }
     records_by_id: dict[str, dict[str, Any]] = {}
     for card in cards_data["cards"]:
         raw_id = card.get("id")
@@ -122,6 +135,8 @@ def _collect_goal_queue(
                 desired_retention=desired_retention,
                 cards_data=cards_data,
                 card_record=record,
+                exam_date=exam_date,
+                node_weight=weights_by_node.get(str(item["node_id"]), 1.0),
             )
         )
     return queue
@@ -232,19 +247,30 @@ def run_flashcards_session(
                 break
             if choice in ("1", "2", "3", "4"):
                 rating = int(choice)
-                result = apply_card_review(
-                    card_record=entry.card_record,
-                    rating_value=rating,
+                tx = run_card_review_transaction(
+                    paths,
+                    entry.goal_id,
+                    entry.card_id,
+                    rating,
                     today=today,
-                    desired_retention=entry.desired_retention,
+                    snapshot_mastery=False,
                 )
-                save_json_object(paths.cards_path(entry.goal_id), entry.cards_data)
+                result = tx.review_result
                 rating_counts[rating] += 1
                 reviewed_total += 1
                 output_fn(
                     f"-> {rating} ({VALID_RATINGS[rating]}): due={result.new_due} "
                     f"(+{result.interval_days} d, state={result.new_state})"
                 )
+                if tx.fire_summary.get("total_affected_cards", 0) > 0:
+                    output_fn(
+                        f"   FIRe: credited={tx.fire_summary['down_credit_nodes']}n/"
+                        f"{tx.fire_summary['down_credit_cards']}c, "
+                        f"penalty={tx.fire_summary['up_penalty_nodes']}n/"
+                        f"{tx.fire_summary['up_penalty_cards']}c, "
+                        f"diag={tx.fire_summary['down_diagnostic_nodes']}n/"
+                        f"{tx.fire_summary['down_diagnostic_cards']}c"
+                    )
                 if rating == 1:
                     ai_review_items.append((entry.card_id, entry.goal_id, entry.node_id, "Again"))
                 break
@@ -272,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         paths = resolve_paths(args.root)
-        today = parse_iso_date(args.today, "--today") if args.today is not None else date.today()
+        today = parse_iso_date(args.today, "--today") if args.today is not None else study_today()
         return run_flashcards_session(
             paths=paths,
             explicit_goal=args.goal,

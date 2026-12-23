@@ -10,6 +10,8 @@ import sympy as sp
 
 MAX_EXPR_LENGTH = 500
 MAX_EQUATIONS = 10
+MAX_AST_NODES = 300
+MAX_AST_DEPTH = 50
 MAX_EXPONENT_ABS = 1000
 MAX_FACTORIAL_ARG = 1000
 MAX_BINOMIAL_ARG = 1000
@@ -23,6 +25,35 @@ VALID_DOMAINS = ("real", "complex")
 AGENT_VERIFICATION_LABEL = "agent-verification-only"
 
 IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+FORBIDDEN_IDENTIFIERS = frozenset(
+    {
+        "import",
+        "lambda",
+        "open",
+        "exec",
+        "eval",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "builtins",
+        "breakpoint",
+        "input",
+        "type",
+        "object",
+        "dir",
+        "help",
+        "exit",
+        "quit",
+        "super",
+        "classmethod",
+        "staticmethod",
+        "property",
+    }
+)
 
 
 class MathCheckError(ValueError):

@@ -1,38 +1,32 @@
-"""Adapter around the py-fsrs library for reviewing cards in state/goals/<goal_id>/cards.json."""
+"""Pure-stdlib FSRS-6 adapter for reviewing and previewing cards in cards.json."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 
-from fsrs import Card, Rating, Scheduler, State
-
+from fsrs_exam import (
+    DEFAULT_DESIRED_RETENTION as FSRS6_DEFAULT_RETENTION,
+    FSRS6_DEFAULT_WEIGHTS,
+    fsrs6_review_step,
+    resolve_elapsed_days,
+    schedule_interval_days,
+)
 from tracking.config import (
     DEFAULT_DESIRED_RETENTION,
     MAX_DESIRED_RETENTION,
     VALID_RATINGS,
-    parse_iso_datetime_utc,
+    parse_iso_date,
 )
 
-# py-fsrs 6.x has only Learning/Review/Relearning (no State.New).
-_STATE_FROM_STR = {
-    "new": State.Learning,
-    "learning": State.Learning,
-    "review": State.Review,
-    "relearning": State.Relearning,
-}
-_STATE_TO_STR = {
-    State.Learning: "learning",
-    State.Review: "review",
-    State.Relearning: "relearning",
-}
+_VALID_STATES = ("new", "learning", "review", "relearning")
 
 
 @dataclass(frozen=True)
 class CardReviewResult:
-    """Summary of an FSRS card review update."""
+    """Summary of an FSRS-6 card review update."""
 
     card_id: str
     node_id: str
@@ -48,6 +42,8 @@ class CardReviewResult:
     reps: int
     lapses: int
     desired_retention: float
+    exam_safe: bool = False
+    elapsed_days: float = 0.0
 
 
 def _parse_optional_positive_float(value: object, field_name: str) -> float | None:
@@ -67,64 +63,7 @@ def _parse_non_negative_int(value: object, field_name: str) -> int:
     return value
 
 
-def _build_fsrs_card(fsrs_data: dict[str, Any], review_dt: datetime) -> tuple[Card, str]:
-    raw_state = fsrs_data.get("state", "new")
-    if not isinstance(raw_state, str) or raw_state not in _STATE_FROM_STR:
-        raise ValueError(
-            f"Invalid card fsrs state {raw_state!r}; expected one of {tuple(_STATE_FROM_STR)}."
-        )
-
-    due_raw = fsrs_data.get("due")
-    due_dt = parse_iso_datetime_utc(due_raw, "fsrs.due") if due_raw is not None else review_dt
-
-    if raw_state == "new":
-        return (
-            Card(
-                state=State.Learning,
-                step=0,
-                stability=None,
-                difficulty=None,
-                due=due_dt,
-                last_review=None,
-            ),
-            raw_state,
-        )
-
-    stability = _parse_optional_positive_float(fsrs_data.get("stability"), "stability")
-    difficulty = _parse_optional_positive_float(fsrs_data.get("difficulty"), "difficulty")
-    fsrs_state = _STATE_FROM_STR[raw_state]
-    step = None if fsrs_state == State.Review else 0
-
-    last_review_raw = fsrs_data.get("last_review")
-    last_review_dt: datetime | None = None
-    if last_review_raw is not None:
-        last_review_dt = parse_iso_datetime_utc(last_review_raw, "fsrs.last_review")
-    elif stability is not None:
-        # Legacy cards without last_review need an estimate so py-fsrs v6 does not report retrievability=0.
-        last_review_dt = due_dt - timedelta(days=max(1, round(stability)))
-
-    return (
-        Card(
-            state=fsrs_state,
-            step=step,
-            stability=stability,
-            difficulty=difficulty,
-            due=due_dt,
-            last_review=last_review_dt,
-        ),
-        raw_state,
-    )
-
-
-def apply_card_review(
-    card_record: dict[str, Any],
-    rating_value: int,
-    today: date,
-    desired_retention: float = DEFAULT_DESIRED_RETENTION,
-) -> CardReviewResult:
-    """Update card_record['fsrs'] in place using py-fsrs and return review summary."""
-    if isinstance(rating_value, bool) or rating_value not in VALID_RATINGS:
-        raise ValueError(f"Rating must be one of {tuple(VALID_RATINGS)}, got {rating_value!r}.")
+def _validate_retention_arg(desired_retention: float) -> float:
     if (
         isinstance(desired_retention, bool)
         or not isinstance(desired_retention, (int, float))
@@ -134,43 +73,150 @@ def apply_card_review(
         raise ValueError(
             f"desired_retention must be in (0, {MAX_DESIRED_RETENTION}], got {desired_retention!r}."
         )
+    return float(desired_retention)
+
+
+def _extract_card_params(
+    fsrs_data: dict[str, Any],
+    today: date,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, float | None, float | None, float]:
+    raw_state = fsrs_data.get("state", "new")
+    if not isinstance(raw_state, str) or raw_state not in _VALID_STATES:
+        raise ValueError(f"Invalid card fsrs state {raw_state!r}; expected one of {_VALID_STATES}.")
+
+    if raw_state == "new":
+        return raw_state, None, None, 0.0
+
+    stability = _parse_optional_positive_float(fsrs_data.get("stability"), "stability")
+    difficulty = _parse_optional_positive_float(fsrs_data.get("difficulty"), "difficulty")
+    last_review_raw = fsrs_data.get("last_review")
+    due_raw = fsrs_data.get("due")
+    virtual_raw = fsrs_data.get("virtual_last_review")
+
+    if last_review_raw is not None:
+        parse_iso_date(last_review_raw, "fsrs.last_review")
+    if virtual_raw is None and last_review_raw is None and due_raw is not None:
+        parse_iso_date(due_raw, "fsrs.due")
+
+    elapsed = resolve_elapsed_days(fsrs_data, today, now_utc=now_utc)
+    return raw_state, stability, difficulty, elapsed
+
+
+def _tau_days(exam_date: date | None, today: date) -> int | None:
+    if exam_date is None:
+        return None
+    return (exam_date - today).days
+
+
+def _card_fuzz_seed(card_record: dict[str, Any], reps: int, today: date) -> str:
+    # Omit rating from seed so previews match applied intervals and preserve monotonicity 1<=2<=3<=4.
+    return f"{card_record.get('id', '')}:{reps}:{today.isoformat()}"
+
+
+def preview_card_intervals(
+    card_record: dict[str, Any],
+    today: date,
+    desired_retention: float = DEFAULT_DESIRED_RETENTION,
+    *,
+    exam_date: date | None = None,
+    node_weight: float = 1.0,
+    enable_fuzz: bool = True,
+    now_utc: datetime | None = None,
+) -> dict[str, int]:
+    """Compute non-mutating whole-day FSRS-6 interval previews for ratings 1..4."""
+    base_dr = _validate_retention_arg(desired_retention)
+    fsrs_data = card_record.get("fsrs")
+    if not isinstance(fsrs_data, dict):
+        return {str(rating): 0 for rating in VALID_RATINGS}
+
+    state, stability, difficulty, elapsed = _extract_card_params(fsrs_data, today, now_utc=now_utc)
+    reps = _parse_non_negative_int(fsrs_data.get("reps", 0), "reps")
+    tau = _tau_days(exam_date, today)
+    seed = _card_fuzz_seed(card_record, reps, today)
+
+    previews: dict[str, int] = {}
+    for rating_value in VALID_RATINGS:
+        new_s, _new_d = fsrs6_review_step(
+            state=state,
+            stability=stability,
+            difficulty=difficulty,
+            elapsed_days=elapsed,
+            rating=rating_value,
+            weights=FSRS6_DEFAULT_WEIGHTS,
+        )
+        interval_days, _eff_dr, _safe = schedule_interval_days(
+            stability=new_s,
+            base_dr=base_dr,
+            weight=node_weight,
+            tau_days=tau,
+            enable_fuzz=enable_fuzz,
+            fuzz_seed=seed,
+            weights=FSRS6_DEFAULT_WEIGHTS,
+        )
+        previews[str(rating_value)] = max(1, interval_days)
+    return previews
+
+
+def apply_card_review(
+    card_record: dict[str, Any],
+    rating_value: int,
+    today: date,
+    desired_retention: float = DEFAULT_DESIRED_RETENTION,
+    *,
+    exam_date: date | None = None,
+    node_weight: float = 1.0,
+    enable_fuzz: bool = True,
+    now_utc: datetime | None = None,
+) -> CardReviewResult:
+    """Update card_record['fsrs'] in place using FSRS-6 and return review summary."""
+    if isinstance(rating_value, bool) or rating_value not in VALID_RATINGS:
+        raise ValueError(f"Rating must be one of {tuple(VALID_RATINGS)}, got {rating_value!r}.")
+    base_dr = _validate_retention_arg(desired_retention if desired_retention is not None else FSRS6_DEFAULT_RETENTION)
 
     fsrs_data = card_record.get("fsrs")
     if not isinstance(fsrs_data, dict):
         raise ValueError(f"Card {card_record.get('id')!r} is missing a valid 'fsrs' object.")
 
-    review_dt = datetime(today.year, today.month, today.day, tzinfo=timezone.utc)
     previous_due = fsrs_data.get("due")
-    fsrs_card, previous_state = _build_fsrs_card(fsrs_data, review_dt)
-
-    # Empty learning/relearning steps and disabled fuzzing yield deterministic whole-day YYYY-MM-DD intervals.
-    scheduler = Scheduler(
-        desired_retention=float(desired_retention),
-        learning_steps=(),
-        relearning_steps=(),
-        enable_fuzzing=False,
-    )
-    updated_card, _review_log = scheduler.review_card(
-        card=fsrs_card,
-        rating=Rating(rating_value),
-        review_datetime=review_dt,
-    )
-
-    if updated_card.stability is None or updated_card.difficulty is None:
-        raise RuntimeError("FSRS scheduler returned empty stability or difficulty.")
-
-    new_state = _STATE_TO_STR[updated_card.state]
-    new_due_date = updated_card.due.date()
-    new_due_iso = new_due_date.isoformat()
-    interval_days = (new_due_date - today).days
-
-    reps = _parse_non_negative_int(fsrs_data.get("reps", 0), "reps") + 1
+    previous_state, stability, difficulty, elapsed = _extract_card_params(fsrs_data, today, now_utc=now_utc)
+    reps_before = _parse_non_negative_int(fsrs_data.get("reps", 0), "reps")
     lapses = _parse_non_negative_int(fsrs_data.get("lapses", 0), "lapses")
-    if rating_value == Rating.Again.value and previous_state == "review":
-        lapses += 1
 
-    new_stability = round(float(updated_card.stability), 4)
-    new_difficulty = round(float(updated_card.difficulty), 4)
+    new_s, new_d = fsrs6_review_step(
+        state=previous_state,
+        stability=stability,
+        difficulty=difficulty,
+        elapsed_days=elapsed,
+        rating=rating_value,
+        weights=FSRS6_DEFAULT_WEIGHTS,
+    )
+    tau = _tau_days(exam_date, today)
+    seed = _card_fuzz_seed(card_record, reps_before, today)
+    interval_days, effective_dr, exam_safe = schedule_interval_days(
+        stability=new_s,
+        base_dr=base_dr,
+        weight=node_weight,
+        tau_days=tau,
+        enable_fuzz=enable_fuzz,
+        fuzz_seed=seed,
+        weights=FSRS6_DEFAULT_WEIGHTS,
+    )
+
+    if rating_value == 1:
+        new_state = "relearning" if previous_state == "review" else "learning"
+        if previous_state == "review":
+            lapses += 1
+    else:
+        new_state = "review"
+
+    reps = reps_before + 1
+    new_due_date = today + timedelta(days=interval_days)
+    new_due_iso = new_due_date.isoformat()
+
+    new_stability = round(float(new_s), 4)
+    new_difficulty = round(float(new_d), 4)
 
     fsrs_data["stability"] = new_stability
     fsrs_data["difficulty"] = new_difficulty
@@ -179,6 +225,9 @@ def apply_card_review(
     fsrs_data["reps"] = reps
     fsrs_data["lapses"] = lapses
     fsrs_data["last_review"] = today.isoformat()
+    # Explicit review resets any virtual FIRe anchor and implicit extension streak.
+    fsrs_data["virtual_last_review"] = None
+    fsrs_data["imp_streak"] = 0
 
     return CardReviewResult(
         card_id=str(card_record.get("id", "")),
@@ -194,5 +243,7 @@ def apply_card_review(
         interval_days=interval_days,
         reps=reps,
         lapses=lapses,
-        desired_retention=float(desired_retention),
+        desired_retention=round(effective_dr, 4),
+        exam_safe=exam_safe,
+        elapsed_days=round(elapsed, 6),
     )

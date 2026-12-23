@@ -18,7 +18,7 @@ from tracking.storage import list_goal_ids, load_profile, save_json_object
 
 BACKUP_PREFIX = "cognitutor-backup"
 ALLOWED_ARCHIVE_ROOTS = ("state", "goals")
-EXCLUDED_SUFFIXES = (".bak", ".tmp", ".pyc", ".pyo", ".part")
+EXCLUDED_SUFFIXES = (".bak", ".tmp", ".lock", ".pyc", ".pyo", ".part")
 EXCLUDED_NAMES = (".gitkeep", ".ds_store", "thumbs.db")
 MAX_RESTORE_FILES = 10_000
 MAX_RESTORE_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
@@ -93,7 +93,7 @@ def _collect_workspace_data_files(
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d != "__pycache__" and not (current_dir / d).is_symlink()
+                if d not in ("__pycache__", ".backups") and not (current_dir / d).is_symlink()
             )
             for filename in sorted(filenames):
                 file_path = current_dir / filename

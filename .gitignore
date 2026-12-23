@@ -27,5 +27,7 @@ state/goals/*
 state/dashboard.html
 state/*.html
 cognitutor-backup-*.zip
+exports/
 *.bak
 *.tmp
+*.lock

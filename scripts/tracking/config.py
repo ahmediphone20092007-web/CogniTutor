@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -49,8 +49,194 @@ VALID_CARD_TYPES = ("concept", "cloze", "contrast")
 HYPERCORRECTION_DAYS = 7
 VALID_RATINGS = {1: "Again", 2: "Hard", 3: "Good", 4: "Easy"}
 
+MENTAL_MODEL_MAX_ITEMS = 3
+MISCONCEPTIONS_MAX_ITEMS = 3
+ARCHIVED_REASONING_MAX_ITEMS = 20
+MASTERY_BACKUP_RETENTION = 10
+REASONING_NOTE_MAX_LEN = 140
+
 _SAFE_GOAL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MULTI_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def truncate_reasoning_text(text: str, max_len: int = REASONING_NOTE_MAX_LEN) -> str:
+    """Collapse whitespace and softly truncate long reasoning notes at a word boundary."""
+    cleaned = _MULTI_WHITESPACE_RE.sub(" ", text).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 1:
+        return "…" if max_len == 1 else ""
+    prefix = cleaned[: max_len - 1]
+    space_idx = prefix.rfind(" ")
+    if space_idx >= max_len // 2:
+        trimmed = prefix[:space_idx]
+    else:
+        trimmed = prefix
+    trimmed = trimmed.rstrip(" ,.;:-")
+    if not trimmed:
+        trimmed = prefix.rstrip()
+    return f"{trimmed}…"
+
+
+def normalize_reasoning_list(
+    raw: object,
+    field_name: str,
+    *,
+    max_items: int = 3,
+    max_len: int = REASONING_NOTE_MAX_LEN,
+) -> list[str]:
+    """Validate, normalize, deduplicate, and bound a reasoning memory string list."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"Field '{field_name}' must be a list of strings or null, got {raw!r}.")
+    items: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"Field '{field_name}' must contain only strings, got {item!r}.")
+        cleaned = truncate_reasoning_text(item, max_len=max_len)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(cleaned)
+    return items[-max_items:] if max_items > 0 else []
+
+
+def merge_reasoning_entries_with_evicted(
+    existing: object,
+    additions: Sequence[str],
+    *,
+    field_name: str,
+    max_items: int = 3,
+    max_len: int = REASONING_NOTE_MAX_LEN,
+) -> tuple[list[str], list[str]]:
+    """Append unique normalized reasoning notes and return (kept, evicted_fifo_items)."""
+    current = normalize_reasoning_list(existing, field_name, max_items=max_items, max_len=max_len)
+    seen = {item.casefold() for item in current}
+    for raw_entry in additions:
+        if not isinstance(raw_entry, str) or not raw_entry.strip():
+            raise ValueError(f"Field '{field_name}' entry must be a non-empty string.")
+        cleaned = truncate_reasoning_text(raw_entry, max_len=max_len)
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        current.append(cleaned)
+    evicted: list[str] = []
+    if max_items > 0 and len(current) > max_items:
+        evicted = current[:-max_items]
+        current = current[-max_items:]
+    return current, evicted
+
+
+def merge_reasoning_entries(
+    existing: object,
+    additions: Sequence[str],
+    *,
+    field_name: str,
+    max_items: int = 3,
+    max_len: int = REASONING_NOTE_MAX_LEN,
+) -> list[str]:
+    """Append unique normalized reasoning notes with FIFO eviction to max_items."""
+    kept, _evicted = merge_reasoning_entries_with_evicted(
+        existing,
+        additions,
+        field_name=field_name,
+        max_items=max_items,
+        max_len=max_len,
+    )
+    return kept
+
+
+def resolve_misconceptions_with_removed(
+    existing: object,
+    patterns: Sequence[str],
+    *,
+    field_name: str = "misconceptions",
+    max_items: int = MISCONCEPTIONS_MAX_ITEMS,
+    max_len: int = REASONING_NOTE_MAX_LEN,
+) -> tuple[list[str], list[str]]:
+    """Remove misconceptions matching case-insensitive substrings or 'all'; return (kept, removed)."""
+    current = normalize_reasoning_list(existing, field_name, max_items=max_items, max_len=max_len)
+    removed: list[str] = []
+    for raw_pattern in patterns:
+        if not isinstance(raw_pattern, str) or not raw_pattern.strip():
+            raise ValueError("Field '--resolve-misconception' must be a non-empty string.")
+        pat = _MULTI_WHITESPACE_RE.sub(" ", raw_pattern).strip()
+        pat_key = pat.casefold()
+        if pat_key == "all":
+            removed.extend(current)
+            current = []
+        else:
+            next_current: list[str] = []
+            for item in current:
+                if pat_key in item.casefold():
+                    removed.append(item)
+                else:
+                    next_current.append(item)
+            current = next_current
+    return current, removed
+
+
+def resolve_misconceptions_entries(
+    existing: object,
+    patterns: Sequence[str],
+    *,
+    field_name: str = "misconceptions",
+    max_items: int = MISCONCEPTIONS_MAX_ITEMS,
+    max_len: int = REASONING_NOTE_MAX_LEN,
+) -> list[str]:
+    """Remove misconceptions matching case-insensitive substrings or 'all'; ignore misses."""
+    kept, _removed = resolve_misconceptions_with_removed(
+        existing,
+        patterns,
+        field_name=field_name,
+        max_items=max_items,
+        max_len=max_len,
+    )
+    return kept
+
+
+def append_archived_reasoning(
+    existing: object,
+    items: Sequence[str],
+    *,
+    reason: str,
+    archive_date: date,
+    max_items: int = ARCHIVED_REASONING_MAX_ITEMS,
+) -> list[str]:
+    """Append dated evicted/resolved reasoning notes into a bounded archive list."""
+    current: list[str] = []
+    if existing is None:
+        current = []
+    elif isinstance(existing, list):
+        for entry in existing:
+            if isinstance(entry, str) and entry.strip():
+                current.append(entry.strip())
+            elif isinstance(entry, dict) and isinstance(entry.get("text"), str) and entry["text"].strip():
+                tag_date = str(entry.get("date") or archive_date.isoformat())
+                tag_reason = str(entry.get("reason") or "archived")
+                current.append(f"[{tag_date} {tag_reason}] {entry['text'].strip()}")
+    seen = {item.casefold() for item in current}
+    stamp = archive_date.isoformat()
+    for raw_item in items:
+        cleaned = _MULTI_WHITESPACE_RE.sub(" ", str(raw_item)).strip()
+        if not cleaned:
+            continue
+        formatted = f"[{stamp} {reason}] {cleaned}"
+        key = formatted.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        current.append(formatted)
+    if max_items > 0 and len(current) > max_items:
+        current = current[-max_items:]
+    return current
 
 
 def configure_utf8_streams() -> None:
@@ -133,10 +319,25 @@ class TrackerPaths:
         clean_id = validate_goal_id(goal_id)
         return _resolve_inside(self.state_goals_dir, clean_id, "errors.json", label=f"Goal errors {clean_id!r}")
 
+    def review_log_path(self, goal_id: str) -> Path:
+        """Return validated state/goals/<goal_id>/review_log.jsonl path."""
+        clean_id = validate_goal_id(goal_id)
+        return _resolve_inside(
+            self.state_goals_dir,
+            clean_id,
+            "review_log.jsonl",
+            label=f"Goal review log {clean_id!r}",
+        )
+
     def sessions_dir(self, goal_id: str) -> Path:
         """Return validated state/goals/<goal_id>/sessions directory path."""
         clean_id = validate_goal_id(goal_id)
         return _resolve_inside(self.state_goals_dir, clean_id, "sessions", label=f"Goal sessions {clean_id!r}")
+
+    def backups_dir(self, goal_id: str) -> Path:
+        """Return validated state/goals/<goal_id>/.backups directory path."""
+        clean_id = validate_goal_id(goal_id)
+        return _resolve_inside(self.state_goals_dir, clean_id, ".backups", label=f"Goal backups {clean_id!r}")
 
 
 def resolve_paths(root: Path | None = None) -> TrackerPaths:

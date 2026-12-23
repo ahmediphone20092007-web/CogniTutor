@@ -1,60 +1,58 @@
 ---
 name: review
-description: Spaced review prioritizing zero-token offline flashcards_cli.py for routine FSRS cards; agent handles hypercorrection errors, due/provisional nodes, and failed/flagged (1/f) cards with interleaving and tracker.py.
+description: Spaced review prioritizing 0-token desktop Cards tab / flashcards_cli.py; agent handles flagged (F/1) cards, hypercorrection errors, due nodes, reasoning memory updates, and Red Flag strategy shifts.
 ---
 
-# review — spaced review & interleaving
+# review — spaced review, `F` cards & Red Flag check
 
 ## Zero-Token First
-- For routine FSRS cards, tell user to run offline trainer (**0 tokens**):
-  - Win: `.venv\Scripts\python.exe scripts/flashcards_cli.py [--goal <id> | --all-goals] [--limit N]`
-  - POSIX: `.venv/bin/python scripts/flashcards_cli.py [--goal <id> | --all-goals] [--limit N]`
-- Use the agent session ONLY for: (a) hypercorrection errors, (b) due/`provisional` nodes, or (c) card IDs rated `1` or flagged `f` pasted from `flashcards_cli.py`.
+- For routine FSRS cards, point user to **0-token review**:
+  - Desktop dashboard **Cards** tab (`scripts/dashboard.py`, press `F` to flag for AI), OR
+  - Terminal: `.venv\Scripts\python.exe scripts/flashcards_cli.py [--goal <id> | --all-goals] [--limit N]` (POSIX: `.venv/bin/python`).
+- Use the agent ONLY for: (a) hypercorrection errors, (b) due/`provisional`/`needs_review` nodes, (c) cards rated `1` or flagged `F`/`f`, or (d) Red Flag strategy reset.
 
 ## Inputs (fixed cache order; no raw JSON / SPEC / pedagogy_rules reads)
 1. `docs/pedagogy_lite.md` -> this skill -> 1 `domains/<domain>.md` (fallback `universal.md`).
-2. `scripts/tracker.py brief` (independent commands: `;` on Win PS 5.1 — never `&&` in PS 5.1; check shell before `&&`; Python: `.venv\Scripts\python.exe` on Win / `.venv/bin/python` on macOS/Linux) + `due` -> `scripts/tracker.py context <node_id>` per active node.
-3. Sources from `context`: `<stem>.toc.md` first, targeted line range only; open `assets/` PNGs only if essential.
+2. `scripts/tracker.py brief` (`;` on Win PS 5.1, never `&&`; OS venv Python) + `due` -> `scripts/tracker.py context <node_id>`.
+3. Sources from `context`: `<stem>.toc.md` first, targeted lines only; `assets/` PNGs only if essential.
 
 ## Outputs
-- State via `scripts/tracker.py`: `review-card`, `record-step`, `add-card` (+ `resolved: true` targeted JSON edit for cleared hypercorrection errors).
+- State via `scripts/tracker.py`: `review-card`, `record-step` (incl. `--mental-model`/`--misconception`/`--resolve-misconception`), `add-card` (+ `resolved: true` targeted edit in `errors.json`).
 - Log: `state/goals/<goal_id>/sessions/YYYY-MM-DD_review.md`.
 
 Status/prereq/outer-fringe/date defs: `skills/diagnose/SKILL.md`.
 
 ## Protocol
 
-### 0. Preconditions
-1. Load `docs/pedagogy_lite.md`; run `tracker.py brief` + `tracker.py due` (or `--goal` / `--all-goals` / `--json`).
-2. `Active goal: none` -> `goal-init`. Validation error -> stop, report, write nothing.
-3. Load 1 `domains/<domain>.md` matching `brief`. Note `retention` from `brief` (<=0.95).
-4. If queue empty (0 errors, 0 nodes, 0 cards) -> report nothing due; suggest `learn`/`diagnose`. Do not over-review.
-5. If only FSRS cards are due (0 errors, 0 nodes) and user did not paste `1`/`f` IDs -> recommend `scripts/flashcards_cli.py` first.
+### 0. Preconditions & Red Flag Trigger
+1. Load `docs/pedagogy_lite.md`; run `tracker.py brief` + `tracker.py due` (or `--goal`/`--all-goals`/`--json`). `Active goal: none` -> `goal-init`; error -> stop & report.
+2. Load 1 `domains/<domain>.md`. Note `retention` (<=0.95).
+3. Empty queue (0 errors, 0 nodes, 0 cards) -> report nothing due; suggest `learn` or `drill`.
+4. Only unflagged FSRS cards due (no `1`/`F` pasted) -> recommend desktop Cards / `flashcards_cli.py` first.
+5. **Red Flag trigger:** inspect `red_flag`/`red_flag_reasons` from `context` (wheel-spinning, `needs_review`, >=2 open errors, >=1 `C=3` error, single card `lapses >= 2`, lapse rate >=0.35 with `reps >= 3`). If systemic failures appear across completed nodes, **stop racing through the DAG** and propose a strategy shift (simplify steps, re-anchor on textbook/notes, repair soft prerequisite, or switch to `unstick`/`learn`).
 
 ### 1. Build Interleaved Round (10–15 items)
-1. Priority: (1) hypercorrection errors (`resolved: false`, `hypercorrection_due <= today`), (2) due/`provisional` nodes (`>24h` or `next_review <= today`), (3) FSRS cards (`1`/`f` or agent-requested).
-2. Mix **related** items within same goal; never two identical methods or same node back-to-back if >=2 options remain (for single-node cards, alternate `concept`/`cloze`/`contrast`).
-3. **Never reveal topic, method, or task type pre-attempt.**
+1. Priority: (1) hypercorrection errors (`resolved: false`, `hypercorrection_due <= today`), (2) `red_flag` / due `provisional` nodes, (3) flagged (`F`/`1`) FSRS cards.
+2. Mix related items within same goal; avoid same node back-to-back if >=2 options exist (alternate `concept`/`cloze`/`contrast` for single node).
+3. **Never reveal topic, node, or method pre-attempt.**
 
-### 2. Turn Loop (1 Item / Turn + CBM, 3–8 lines)
-1. Issue 1 prompt; require answer (+ steps per `format_constraints` from `context`) AND `C=1/2/3`. No `C` -> ask for `C` before grading.
-2. Verify via `scripts/math_check.py` (only `stem_math` mandatory / `higher_math` optional w/ numeric/symbolic work) or `domains/<domain>.md` (code tests for `programming`).
-3. 3-part feedback on error: broke -> principle -> next action. `C=3` + error -> immediate refutation. Immediate for STEM/code/languages; delayed OK after short block for dense texts.
+### 2. Turn Loop (1 Item / Turn, 3–8 lines)
+1. Issue prompt; require answer + **1–2 phrases of reasoning** + confidence `C=1/2/3` (`L/M/H`). Missing `C` -> ask before grading.
+2. **Verify BEFORE verdict:** `scripts/math_check.py` (`stem_math` mandatory, `higher_math` optional) or run code/tests (`programming`) or `domains/<domain>.md`.
+3. 3-part feedback on error: broke -> principle -> next action. `C=3` + error -> immediate counterexample. Use 4-step hint ladder if learner asks for help on a due node.
 
 ### 3. Persist Immediately After Each Answer
-- **FSRS card:** `scripts/tracker.py review-card <card_id> --rating <1|2|3|4>`
-  (wrong -> `1` Again; correct C=1 -> `2` Hard; correct C=2 or effortful C=3 -> `3` Good; easy C=3 -> `4` Easy). Never compute FSRS fields manually.
-- **Node (`provisional`/`next_review`) — ONE call:**
-  `scripts/tracker.py record-step <node_id> --correct <true|false> --cbm <1|2|3> [--status ...] [--gate-true ...] [--gate-false ...] [--next-review YYYY-MM-DD|none] [--error-type ... --what "..." --cause "..." --fix "..."]`
-  - Correct w/ `C>=2` -> `--correct true`; wrong or `C=1` guess -> `--correct false`.
-  - `provisional` pass (`C>=2`) -> `--gate-true delayed_24h` (+ `interleaved_transfer`, `cbm_c3`, `format_ok`, `serial_3_or_bkt` as earned). `mastered` ONLY when all 6 flags true; else keep `provisional`, `--next-review <tomorrow>`.
-  - `mastered` pass -> push `--next-review` forward (+7/+14/+30d). Any fail -> `--status needs_review --gate-false delayed_24h`.
-  - `wheel_spinning=true` -> halt drills, move to `needs_review`, fix in `learn`.
-  - Recalc outer fringe on status change; check `tracker.py outer-fringe`.
-- **Hypercorrection error:** correct w/ `C>=2` -> mark `resolved: true` (targeted edit in `errors.json`) + `record-step <node_id> --correct true --cbm <2|3>`. Error/`C=1` -> keep unresolved, refutation, move `hypercorrection_due` +7d, `record-step ... --correct false` (+ `--status needs_review` if `mastered`/`provisional`).
-- **New FSRS cards (`lapse`/`rule` only, AFTER fix + explanation):** `scripts/tracker.py add-card <node_id> --front "..." --back "..." --type <concept|cloze|contrast>`. No card for `slip`.
+- **FSRS card:** `scripts/tracker.py review-card <card_id> --rating <1|2|3|4>` (wrong -> `1`; correct `C=1` -> `2`; correct `C=2`/effortful `C=3` -> `3`; easy `C=3` -> `4`). If a failure clearly stems from a base node gap, add `--failed-prereq <node_id>`; revert mistakes via `tracker.py undo-review`. If card was flagged `F` and is now solid, note its fix and (if requested) unflag in desktop UI.
+- **Node — ONE call:**
+  `scripts/tracker.py record-step <node_id> --correct <true|false> --cbm <1|2|3> [--status ...] [--gate-true ...] [--gate-false ...] [--next-review YYYY-MM-DD|none] [--claim "..."] [--misconception "..."] [--resolve-misconception "<substr|all>"] [--error-type ... --what "..." --cause "..." --fix "..."]`
+  - Correct w/ `C>=2` & sound logic -> `--correct true`; wrong or `C=1` guess -> `--correct false`.
+  - `provisional` pass -> `--gate-true delayed_24h` (+ earned flags); `mastered` ONLY when all 6 flags true.
+  - `mastered` pass -> push `--next-review` forward (+7/+14/+30d). Fail -> `--status needs_review --gate-false delayed_24h`.
+  - When a flagged misconception is cleared (`C>=2`), pass `--resolve-misconception "<substr>"` and optionally save the corrected takeaway via `--claim`.
+- **Hypercorrection error:** correct w/ `C>=2` -> mark `resolved: true` (targeted edit in `errors.json`) + `record-step --correct true --cbm <2|3> --resolve-misconception "<substr>"`. Wrong/`C=1` -> keep unresolved, refutation, move `hypercorrection_due` +7d.
+- **New 0-token FSRS cards (`lapse`/`rule`/`C=3` trap ONLY, post-fix):** `scripts/tracker.py add-card <node_id> --front "..." --back "..." --type <concept|cloze|contrast>` (no yes/no, 2–3 line answer). No card for `slip`.
 
 ### 4. Close Session
 1. Re-run `tracker.py due` to confirm handled items cleared.
-2. Save `state/goals/<goal_id>/sessions/YYYY-MM-DD_review.md` (suffix `_2`/`_3` if exists): counts (E/U/K, ok/guess/wrong), updated cards/nodes, closed hypercorrections, new errors/cards, wheel-spin events, remaining due, next step.
-3. Short plain summary (moved intervals, `mastered`/`needs_review`, open misconceptions, next review). Do NOT ask "understood?". Remind user to run `/clear`.
+2. Save `state/goals/<goal_id>/sessions/YYYY-MM-DD_review.md` (suffix `_2`/`_3` if exists): counts, handled `F`/`1` cards, resolved misconceptions, Red Flag alerts, strategy changes, remaining due, next step.
+3. Short plain summary + remind user to start a new chat (or run `/clear` if supported).

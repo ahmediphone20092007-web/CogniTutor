@@ -11,7 +11,10 @@ import sympy as sp
 from .config import (
     ALLOWED_CONSTANTS,
     ALLOWED_FUNCTIONS,
+    FORBIDDEN_IDENTIFIERS,
     IDENTIFIER_PATTERN,
+    MAX_AST_DEPTH,
+    MAX_AST_NODES,
     MAX_EQUATIONS,
     MAX_EXPONENT_ABS,
     MAX_EXPR_LENGTH,
@@ -53,9 +56,13 @@ def validate_domain(domain: str) -> str:
 
 
 def validate_identifier(name: str, label: str = "variable") -> str:
-    """Ensure symbol/variable names are safe single identifiers without dunders."""
+    """Ensure symbol/variable names are safe single identifiers without dunders or builtins."""
     cleaned = name.strip()
-    if not IDENTIFIER_PATTERN.match(cleaned) or "__" in cleaned:
+    if (
+        not IDENTIFIER_PATTERN.match(cleaned)
+        or "__" in cleaned
+        or cleaned in FORBIDDEN_IDENTIFIERS
+    ):
         raise MathCheckError(f"Invalid {label} name: {name!r}.")
     return cleaned
 
@@ -69,6 +76,8 @@ def _check_base_text(raw: str, *, allow_equals: bool) -> str:
         raise MathCheckError(
             f"Input length {len(raw)} exceeds maximum allowed {MAX_EXPR_LENGTH} characters."
         )
+    if "__" in raw:
+        raise MathCheckError("Dunder attributes ('__') are not allowed in mathematical input.")
     for char in raw:
         code = ord(char)
         if code < 32 or code == 127:
@@ -94,6 +103,8 @@ def _insert_implicit_multiplication(source: str) -> str:
                 continue
             if tok.type in (tokenize.ERRORTOKEN, tokenize.STRING, tokenize.COMMENT):
                 raise MathCheckError(f"Invalid token {tok.string!r} in expression.")
+            if tok.type == tokenize.OP and tok.string == ".":
+                raise MathCheckError("Attribute access '.' is not allowed in mathematical expressions.")
             tokens.append(tok)
     except tokenize.TokenError as exc:
         raise MathCheckError(f"Malformed expression syntax: {exc}") from exc
@@ -102,7 +113,19 @@ def _insert_implicit_multiplication(source: str) -> str:
         raise MathCheckError("Expression cannot be empty.")
 
     pieces: list[str] = []
+    depth = 0
+    max_depth = 0
     for index, tok in enumerate(tokens):
+        if tok.type == tokenize.OP and tok.string == "(":
+            depth += 1
+            if depth > max_depth:
+                max_depth = depth
+                if max_depth > MAX_AST_DEPTH:
+                    raise MathCheckError(
+                        f"Expression nesting exceeds safety limit ({MAX_AST_DEPTH})."
+                    )
+        elif tok.type == tokenize.OP and tok.string == ")":
+            depth -= 1
         if index > 0:
             prev = tokens[index - 1]
             prev_is_num = prev.type == tokenize.NUMBER
@@ -163,7 +186,18 @@ def _ast_to_sympy(
     domain: str,
     symbol_overrides: dict[str, sp.Symbol],
     symbol_cache: dict[str, sp.Symbol],
+    depth: int = 0,
+    node_count: list[int] | None = None,
 ) -> sp.Expr:
+    if depth > MAX_AST_DEPTH:
+        raise MathCheckError(f"Expression nesting exceeds safety limit ({MAX_AST_DEPTH}).")
+    if node_count is None:
+        node_count = [0]
+    node_count[0] += 1
+    if node_count[0] > MAX_AST_NODES:
+        raise MathCheckError(f"Expression complexity exceeds safety limit ({MAX_AST_NODES} nodes).")
+
+    next_depth = depth + 1
     if isinstance(node, ast.Expression):
         return _ast_to_sympy(
             node.body,
@@ -171,6 +205,8 @@ def _ast_to_sympy(
             domain=domain,
             symbol_overrides=symbol_overrides,
             symbol_cache=symbol_cache,
+            depth=next_depth,
+            node_count=node_count,
         )
 
     if isinstance(node, ast.Constant):
@@ -183,6 +219,8 @@ def _ast_to_sympy(
             domain=domain,
             symbol_overrides=symbol_overrides,
             symbol_cache=symbol_cache,
+            depth=next_depth,
+            node_count=node_count,
         )
         if isinstance(node.op, ast.UAdd):
             return operand
@@ -197,6 +235,8 @@ def _ast_to_sympy(
             domain=domain,
             symbol_overrides=symbol_overrides,
             symbol_cache=symbol_cache,
+            depth=next_depth,
+            node_count=node_count,
         )
         right = _ast_to_sympy(
             node.right,
@@ -204,6 +244,8 @@ def _ast_to_sympy(
             domain=domain,
             symbol_overrides=symbol_overrides,
             symbol_cache=symbol_cache,
+            depth=next_depth,
+            node_count=node_count,
         )
         if isinstance(node.op, ast.Add):
             return left + right
@@ -251,6 +293,8 @@ def _ast_to_sympy(
                 domain=domain,
                 symbol_overrides=symbol_overrides,
                 symbol_cache=symbol_cache,
+                depth=next_depth,
+                node_count=node_count,
             )
             for arg in node.args
         ]
@@ -272,8 +316,9 @@ def parse_expression(
     tokenized = _insert_implicit_multiplication(sanitized)
     try:
         tree = ast.parse(tokenized, mode="eval")
-    except SyntaxError as exc:
-        raise MathCheckError(f"Syntax error in expression {raw!r}: {exc.msg}") from exc
+    except (SyntaxError, RecursionError) as exc:
+        detail = exc.msg if isinstance(exc, SyntaxError) else "nesting too deep"
+        raise MathCheckError(f"Syntax error in expression {raw!r}: {detail}") from exc
 
     cache = symbol_cache if symbol_cache is not None else {}
     overrides = symbol_overrides if symbol_overrides is not None else {}
@@ -286,6 +331,21 @@ def parse_expression(
     )
 
 
+def _check_compound_input(raw: str, label: str) -> None:
+    if not isinstance(raw, str):
+        raise MathCheckError(f"{label} must be a string.")
+    if len(raw) > MAX_EXPR_LENGTH * 2:
+        raise MathCheckError(
+            f"{label} length {len(raw)} exceeds maximum allowed {MAX_EXPR_LENGTH * 2} characters."
+        )
+    if "__" in raw:
+        raise MathCheckError(f"Dunder attributes ('__') are not allowed in {label}.")
+    for char in raw:
+        code = ord(char)
+        if code < 32 or code == 127:
+            raise MathCheckError(f"Control characters are not allowed in {label}.")
+
+
 def parse_equation(
     raw: str,
     *,
@@ -295,8 +355,7 @@ def parse_equation(
 ) -> tuple[sp.Expr, sp.Expr]:
     """Parse an equation containing exactly one '=' into unsimplified (lhs, rhs)."""
     validate_domain(domain)
-    if not isinstance(raw, str):
-        raise MathCheckError("Equation input must be a string.")
+    _check_compound_input(raw, "Equation input")
     if any(token in raw for token in _COMPARISON_TOKENS):
         raise MathCheckError(f"Only single '=' equations are supported, got {raw!r}.")
     parts = raw.split("=")
@@ -390,6 +449,7 @@ def parse_substitution_input(
 ) -> dict[str, sp.Expr]:
     """Parse bare candidate values ('6') or explicit assignments ('x=3; y=2' / 'x=3, y=2')."""
     validate_domain(domain)
+    _check_compound_input(raw, "Substitution input")
     items = _split_substitution_items(raw)
     if len(items) == 1 and "=" not in items[0]:
         if default_var is None:
