@@ -4,8 +4,6 @@
 
 Локальный open-source фреймворк для доказательного AI-обучения прямо внутри твоего AI-агента. Поддерживает любые предметы (`stem_math`, `higher_math`, `programming`, `philosophy`, `languages`, `universal`), несколько параллельных целей с изолированным прогрессом, планировщик FSRS-6 к экзамену с экраном **Сегодня**, FIRe-движок неявных повторений по DAG и нативное десктоп-окно с картой тем и встроенным 0-token тренажёром карточек.
 
-![CogniTutor Dashboard](docs/screenshot-dark.png)
-
 Подробная архитектура — в [SPEC.md](SPEC.md), правила агента — в [AGENTS.md](AGENTS.md), компактная шпаргалка — в [docs/pedagogy_lite.md](docs/pedagogy_lite.md), полный справочник педагогики — в [docs/pedagogy_rules.md](docs/pedagogy_rules.md).
 
 ## Посмотреть за 5 секунд (1 команда)

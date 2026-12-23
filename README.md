@@ -4,8 +4,6 @@
 
 A local, open-source, evidence-based AI tutoring framework that runs inside the AI coding agent you already use. Supports any subject (`stem_math`, `higher_math`, `programming`, `philosophy`, `languages`, `universal`), multiple parallel goals with isolated progress, an FSRS-6 exam planner with a **Today** view and FIRe implicit-repetition DAG, and a native desktop topic map with built-in 0-token flashcards.
 
-![CogniTutor Dashboard](docs/screenshot-dark.png)
-
 Full architecture lives in [SPEC.md](SPEC.md), agent instructions in [AGENTS.md](AGENTS.md), compact pedagogy cheat-sheet in [docs/pedagogy_lite.md](docs/pedagogy_lite.md), and the full pedagogy reference in [docs/pedagogy_rules.md](docs/pedagogy_rules.md).
 
 ## Preview in 5 Seconds (1 Command)
